@@ -5,7 +5,6 @@ import type { DiffView, FileEntry, PaneData, Section, Selection, Snapshot } from
 import {
   commit,
   commitPrompt,
-  escapeMarkdown,
   fileUrlOf,
   findRepo,
   mapLimited,
@@ -521,34 +520,26 @@ export const register: Register = on => {
       const isSelected = data.selected?.path === entry.path && data.selected.section === section
       const choose = () => select(io, { path: entry.path, section })
       const shown = pathFrom(data.cwdPrefix, entry.path)
-      // The name is a link: a plain click reaches onLinkPress and shows the
-      // diff, and Cmd+click opens the file. A deleted file has nothing to
-      // open, so its name is a plain button.
+      // The status and name are one plain button, so a click shows the diff
+      // at once (a click on a link waits to rule out a double-click). The ↗
+      // link after it opens the file. A deleted file has nothing to open.
       const isGone = entry.status === 'D' || !snapshot
       const url = snapshot ? fileUrlOf(snapshot.root, entry.path) : ''
 
       return (
         <Box flexDirection="row" gap={1}>
           <Text color="suggestion">{isSelected ? '▸' : ' '}</Text>
-          <Button key={`open:${section}:${entry.path}`} plain onPress={choose}>
-            <Text color={statusColor(entry)} bold>
-              {entry.status}
-            </Text>
-          </Button>
           <Box flexGrow={1}>
-            {isGone ? (
-              <Button key={`link:${section}:${entry.path}`} plain onPress={choose}>
-                <Text strikethrough>{shown}</Text>
-              </Button>
-            ) : (
-              <Markdown
-                key={`link:${section}:${entry.path}`}
-                text={`[${escapeMarkdown(shown)}](${url})`}
-                pressableLinks={[url]}
-                onLinkPress={choose}
-              />
-            )}
+            <Button key={`open:${section}:${entry.path}`} plain onPress={choose}>
+              <Text color={statusColor(entry)} bold>
+                {entry.status}
+              </Text>{' '}
+              <Text bold={isSelected} strikethrough={isGone}>
+                {shown}
+              </Text>
+            </Button>
           </Box>
+          {isGone ? null : <Markdown key={`file:${section}:${entry.path}`} text={`[↗](${url})`} />}
           <Text dimColor>{countsOf(entry)}</Text>
           {section === 'staged' ? (
             <Button key={`unstage:${entry.path}`} label="−" onPress={() => change(io, 'Unstaging…', (run, r, head) => unstage(run, r, head, [entry.path]))} />
@@ -578,7 +569,7 @@ export const register: Register = on => {
 
     const diffArea = (() => {
       const selected = data.selected
-      if (!selected) return <Text dimColor>Click a file name to see its diff. Cmd+click it to open the file.</Text>
+      if (!selected) return <Text dimColor>Click a file to see its diff. Click ↗ to open the file.</Text>
 
       const diff = data.diff
       const where = selected.section === 'staged' ? 'staged' : 'working tree'

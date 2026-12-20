@@ -674,10 +674,3 @@ export function fileUrlOf(root: string, path: string): string {
 
   return `file://${encodeURI(absolute).replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/#/g, '%23').replace(/\?/g, '%3F')}`
 }
-
-/**
- * Escapes the characters Markdown reads as markup, so a path shows as typed.
- */
-export function escapeMarkdown(text: string): string {
-  return text.replace(/[\\`*_{}[\]()#+\-.!|<>~]/g, char => `\\${char}`)
-}

@@ -71,23 +71,21 @@ test('/dz-diff opens the pane and lists both sections with status and counts', a
     expect(await ui.find({ type: 'Text', text: 'Staged Changes' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Changes$/ })).toBeDefined()
 
-    // Status letters, on the keyboard Button of each row.
-    expect((await ui.find({ key: 'open:staged:src/app.ts' }))?.text).toBe('M')
-    expect((await ui.find({ key: 'open:staged:docs/new.md' }))?.text).toBe('A')
-    expect((await ui.find({ key: 'open:changes:old.txt' }))?.text).toBe('D')
-    expect((await ui.find({ key: 'open:changes:notes.txt' }))?.text).toBe('U')
+    // Each row is one button: the status letter, then the name.
+    expect((await ui.find({ key: 'open:staged:src/app.ts' }))?.text).toBe('M src/app.ts')
+    expect((await ui.find({ key: 'open:staged:docs/new.md' }))?.text).toBe('A docs/new.md')
+    expect((await ui.find({ key: 'open:changes:old.txt' }))?.text).toBe('D old.txt')
+    expect((await ui.find({ key: 'open:changes:notes.txt' }))?.text).toBe('U notes.txt')
 
     // Line counts.
     expect(await ui.find({ type: 'Text', text: '+1 −1' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '+0 −2' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'binary' })).toBeDefined()
 
-    // Each file name links to the file: a plain click shows the diff, and
-    // Cmd+click opens the file.
-    expect((await ui.find({ key: 'link:changes:notes.txt' }))?.text).toBe('[notes\\.txt](file:///repo/notes.txt)')
-    expect((await ui.find({ key: 'link:staged:src/app.ts' }))?.text).toBe('[src/app\\.ts](file:///repo/src/app.ts)')
-    // A deleted file has nothing to open: its name is a plain button.
-    expect((await ui.find({ key: 'link:changes:old.txt' }))?.text).toBe('old.txt')
+    // A ↗ link after each name opens the file; a deleted file has none.
+    expect((await ui.find({ key: 'file:changes:notes.txt' }))?.text).toBe('[↗](file:///repo/notes.txt)')
+    expect((await ui.find({ key: 'file:staged:src/app.ts' }))?.text).toBe('[↗](file:///repo/src/app.ts)')
+    expect(await ui.find({ key: 'file:changes:old.txt' })).toBeUndefined()
 
     // The stage buttons are bracketed buttons (`[ + ]` on the terminal).
     expect((await ui.find({ key: 'stage:notes.txt' }))?.text).toBe('+')
@@ -106,14 +104,11 @@ test('/dz-diff opens the pane and lists both sections with status and counts', a
   expect(git.calls.every(call => ALLOWED.includes(subcommandOf(call) ?? ''))).toBe(true)
 })
 
-test('a plain click on a file name shows its staged diff', async ($, on) => {
+test('a click on a file row shows its staged diff', async ($, on) => {
   await setup($, on)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
 
-  // The press must land on a link the name really draws.
-  const href = 'file:///repo/src/app.ts'
-  expect((await ui.find({ key: 'link:staged:src/app.ts' }))?.text).toContain(`](${href})`)
-  await ui.press({ key: 'link:staged:src/app.ts', link: { href } })
+  await ui.press({ key: 'open:staged:src/app.ts' })
 
   const code = await ui.find({ type: 'Code' })
   expect(code?.text).toBe('@@ -1,2 +1,2 @@\n-const a = 1\n+const a = 2\n export { a }')
@@ -332,7 +327,7 @@ test('Refresh follows the session into another repository', async ($, on) => {
   await ui.press({ key: 'refresh' })
 
   expect(await ui.find({ key: 'open:staged:src/app.ts' })).toBeUndefined()
-  expect((await ui.find({ key: 'link:changes:other.txt' }))?.text).toBe('[other\\.txt](file:///repo-worktree/other.txt)')
+  expect((await ui.find({ key: 'file:changes:other.txt' }))?.text).toBe('[↗](file:///repo-worktree/other.txt)')
   expect(await ui.find({ type: 'Text', text: /feature/ })).toBeDefined()
   // The old file's diff is gone with the old repository.
   expect(await ui.find({ type: 'Code' })).toBeUndefined()
@@ -346,7 +341,7 @@ test('a click on a file shows its diff with no git call, once diffs are read ahe
 
   const before = diffReads()
   await ui.press({ key: 'open:changes:old.txt' })
-  await ui.press({ key: 'link:staged:docs/new.md', link: { href: 'file:///repo/docs/new.md' } })
+  await ui.press({ key: 'open:staged:docs/new.md' })
 
   expect(diffReads()).toBe(before)
   expect((await ui.find({ type: 'Code' }))?.text).toBe('@@ -0,0 +1,2 @@\n+# New\n+text')
@@ -359,8 +354,9 @@ test('file names show relative to the session folder', async ($, on) => {
   )
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
 
-  expect((await ui.find({ key: 'link:staged:src/app.ts' }))?.text).toBe('[app\\.ts](file:///repo/src/app.ts)')
-  expect((await ui.find({ key: 'link:changes:notes.txt' }))?.text).toBe('[\\.\\./notes\\.txt](file:///repo/notes.txt)')
+  expect((await ui.find({ key: 'open:staged:src/app.ts' }))?.text).toBe('M app.ts')
+  expect((await ui.find({ key: 'open:changes:notes.txt' }))?.text).toBe('U ../notes.txt')
+  expect((await ui.find({ key: 'file:changes:notes.txt' }))?.text).toBe('[↗](file:///repo/notes.txt)')
   await ui.unmount()
 })
 
