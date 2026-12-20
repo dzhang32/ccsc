@@ -9,7 +9,7 @@ A plugin marketplace for Claude Code mods. It holds one mod: **dz-diff**.
 - A message box and a **Commit** button at the top.
 - A **Staged Changes** list and a **Changes** list. Each file shows its status (`M` modified, `A` added, `D` deleted, `U` untracked, `!` conflict) and its `+`/`−` line counts.
 - Click a file name to see its diff below the lists. Cmd+click a file name to open the file.
-- **+ Stage** stages a file and **− Unstage** unstages it. **Stage all** and **Unstage all** sit on the list headers. There are no discard or revert buttons.
+- `[ + ]` stages a file and `[ − ]` unstages it. **Stage all** and **Unstage all** sit on the list headers. There are no discard or revert buttons.
 
 ### Diffs
 
@@ -88,7 +88,7 @@ To get later commits, run `claude plugin marketplace update dz-claude-mods` and 
 - In the terminal, the pane docks beside the transcript only in the fullscreen layout. Otherwise it opens above the prompt.
 - In the terminal, a plain click on a file name shows its diff only in the fullscreen layout, because only that layout sends clicks to the pane. Outside it, use the status letter at the start of each row: Tab to it and press Enter.
 - In the fullscreen terminal, a plain click on a file name waits a moment to rule out a double-click. A click on the status letter skips that wait.
-- Each file name is a path, relative to the session's folder. Cmd+click asks Claude Code to show the file, as it does for a file path in a reply. A deleted file has no file to open.
+- Each file name is a `file://` link, shown relative to the session's folder. Cmd+click opens it the way your terminal or the desktop app opens such a link. A deleted file has no file to open, so its name is not a link.
 
 ## Develop
 

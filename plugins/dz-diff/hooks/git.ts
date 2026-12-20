@@ -665,3 +665,19 @@ export async function readFingerprint(run: Run): Promise<string> {
     numstat.ok ? numstat.value : `error:${numstat.error}`,
   ].join('\u0001')
 }
+
+/**
+ * A `file://` URL for a file in the repository, for a link that opens it.
+ */
+export function fileUrlOf(root: string, path: string): string {
+  const absolute = `${root.replace(/\/+$/, '')}/${path}`
+
+  return `file://${encodeURI(absolute).replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/#/g, '%23').replace(/\?/g, '%3F')}`
+}
+
+/**
+ * Escapes the characters Markdown reads as markup, so a path shows as typed.
+ */
+export function escapeMarkdown(text: string): string {
+  return text.replace(/[\\`*_{}[\]()#+\-.!|<>~]/g, char => `\\${char}`)
+}

@@ -5,6 +5,8 @@ import type { DiffView, FileEntry, PaneData, Section, Selection, Snapshot } from
 import {
   commit,
   commitPrompt,
+  escapeMarkdown,
+  fileUrlOf,
   findRepo,
   mapLimited,
   MAX_DIFF_CHARS,
@@ -519,10 +521,11 @@ export const register: Register = on => {
       const isSelected = data.selected?.path === entry.path && data.selected.section === section
       const choose = () => select(io, { path: entry.path, section })
       const shown = pathFrom(data.cwdPrefix, entry.path)
-      const ticks = shown.includes('`') ? '`` ' : '`'
-      // A path in Markdown is what Claude Code opens on Cmd+click, as in a
-      // reply. A deleted file has nothing to open, so it gets a plain button.
-      const isGone = entry.status === 'D'
+      // The name is a link: a plain click reaches onLinkPress and shows the
+      // diff, and Cmd+click opens the file. A deleted file has nothing to
+      // open, so its name is a plain button.
+      const isGone = entry.status === 'D' || !snapshot
+      const url = snapshot ? fileUrlOf(snapshot.root, entry.path) : ''
 
       return (
         <Box flexDirection="row" gap={1}>
@@ -540,16 +543,17 @@ export const register: Register = on => {
             ) : (
               <Markdown
                 key={`link:${section}:${entry.path}`}
-                text={`${ticks}${shown}${[...ticks].reverse().join('')}`}
+                text={`[${escapeMarkdown(shown)}](${url})`}
+                pressableLinks={[url]}
                 onLinkPress={choose}
               />
             )}
           </Box>
           <Text dimColor>{countsOf(entry)}</Text>
           {section === 'staged' ? (
-            <Button key={`unstage:${entry.path}`} label="− Unstage" onPress={() => change(io, 'Unstaging…', (run, r, head) => unstage(run, r, head, [entry.path]))} />
+            <Button key={`unstage:${entry.path}`} label="−" onPress={() => change(io, 'Unstaging…', (run, r, head) => unstage(run, r, head, [entry.path]))} />
           ) : (
-            <Button key={`stage:${entry.path}`} label="+ Stage" onPress={() => change(io, 'Staging…', (run, r) => stage(run, r, [entry.path]))} />
+            <Button key={`stage:${entry.path}`} label="+" onPress={() => change(io, 'Staging…', (run, r) => stage(run, r, [entry.path]))} />
           )}
         </Box>
       )
