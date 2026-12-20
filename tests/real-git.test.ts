@@ -1,0 +1,355 @@
+/**
+ * Runs dz-diff's git module against real git, in a new repository for each
+ * test. Run with `node --test tests/`.
+ */
+
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, test } from 'node:test'
+
+import {
+  commit,
+  commitPrompt,
+  newCommitSince,
+  readFileDiff,
+  readSnapshot,
+  readStagedDiff,
+  stage,
+  stageAll,
+  unstage,
+  unstageAll,
+} from '../plugins/dz-diff/hooks/git.ts'
+import type { Run } from '../plugins/dz-diff/hooks/git.ts'
+
+/** Every argv the module ran, to check what it never runs. */
+const ran: string[][] = []
+
+/** Runs a command; the tests' own setup uses it unrecorded. */
+const rawRun: Run = (argv, init = {}) =>
+  new Promise((resolve, reject) => {
+    const [command = 'git', ...args] = argv
+    const child = spawn(command, args, {
+      cwd: init.cwd,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', chunk => (stdout += chunk))
+    child.stderr.on('data', chunk => (stderr += chunk))
+    child.on('error', reject)
+    child.on('close', code => resolve({ exitCode: code ?? 1, stdout, stderr }))
+    child.stdin.end(init.stdin ?? '')
+  })
+
+/** What the module under test runs: recorded, then run. */
+const run: Run = (argv, init) => {
+  ran.push([...argv])
+  return rawRun(argv, init)
+}
+
+let root = ''
+
+async function git(...args: string[]): Promise<string> {
+  const done = await rawRun(['git', ...args], { cwd: root })
+  assert.equal(done.exitCode, 0, done.stderr)
+  return done.stdout
+}
+
+function write(path: string, text: string | Buffer) {
+  writeFileSync(join(root, path), text)
+}
+
+beforeEach(async () => {
+  root = mkdtempSync(join(tmpdir(), 'dz-diff-'))
+  await git('init', '-q', '-b', 'main')
+  await git('config', 'user.email', 'test@example.com')
+  await git('config', 'user.name', 'Test')
+  await git('config', 'commit.gpgsign', 'false')
+})
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true })
+})
+
+async function snapshotOf() {
+  const read = await readSnapshot(run, root)
+  assert.ok(read.ok, read.ok ? '' : read.error)
+  return read.value
+}
+
+async function seed() {
+  write('keep.txt', 'one\ntwo\nthree\n')
+  write('gone.txt', 'old line 1\nold line 2\n')
+  write('image.bin', Buffer.from([0, 1, 2, 3, 0, 255]))
+  await git('add', '-A')
+  await git('commit', '-q', '-m', 'seed')
+}
+
+test('lists staged and unstaged files with status letters and counts', async () => {
+  await seed()
+  write('keep.txt', 'one\nTWO\nthree\nfour\n')
+  unlinkSync(join(root, 'gone.txt'))
+  write('staged-new.txt', 'a\nb\nc\n')
+  await git('add', 'staged-new.txt')
+  mkdirSync(join(root, 'dir'))
+  write('dir/with space.txt', 'x\ny\n')
+
+  const snap = await snapshotOf()
+
+  assert.equal(snap.branch, 'main')
+  assert.match(snap.head ?? '', /^[0-9a-f]{40}$/)
+  assert.deepEqual(snap.staged, [
+    { path: 'staged-new.txt', status: 'A', added: 3, removed: 0, isBinary: false },
+  ])
+  assert.deepEqual(snap.changes, [
+    { path: 'dir/with space.txt', status: 'U', added: 2, removed: 0, isBinary: false },
+    { path: 'gone.txt', status: 'D', added: 0, removed: 2, isBinary: false },
+    { path: 'keep.txt', status: 'M', added: 2, removed: 1, isBinary: false },
+  ])
+})
+
+test('a modified file shows a normal diff, staged and unstaged apart', async () => {
+  await seed()
+  write('keep.txt', 'one\nTWO\nthree\n')
+  await git('add', 'keep.txt')
+  write('keep.txt', 'one\nTWO\nthree\nfour\n')
+
+  const snap = await snapshotOf()
+  const staged = snap.staged.find(one => one.path === 'keep.txt')
+  const changed = snap.changes.find(one => one.path === 'keep.txt')
+  assert.ok(staged && changed)
+
+  const stagedView = await readFileDiff(run, root, staged, 'staged')
+  assert.equal(stagedView.kind, 'hunks')
+  assert.ok(stagedView.kind === 'hunks')
+  assert.match(stagedView.source, /^@@ /)
+  assert.match(stagedView.source, /^-two$/m)
+  assert.match(stagedView.source, /^\+TWO$/m)
+  assert.doesNotMatch(stagedView.source, /four/)
+
+  const changedView = await readFileDiff(run, root, changed, 'changes')
+  assert.ok(changedView.kind === 'hunks')
+  assert.match(changedView.source, /^\+four$/m)
+  assert.doesNotMatch(changedView.source, /^-two$/m)
+})
+
+test('an untracked file shows the whole file as added lines', async () => {
+  await seed()
+  write('fresh.ts', 'const a = 1\nconst b = 2\n')
+
+  const entry = (await snapshotOf()).changes.find(one => one.path === 'fresh.ts')
+  assert.ok(entry)
+  assert.equal(entry.status, 'U')
+
+  const view = await readFileDiff(run, root, entry, 'changes')
+  assert.deepEqual(view, {
+    kind: 'hunks',
+    source: '@@ -0,0 +1,2 @@\n+const a = 1\n+const b = 2',
+    isCut: false,
+  })
+})
+
+test('a newly added (staged) file shows the whole file as added lines', async () => {
+  await seed()
+  write('added.md', '# Title\n\nBody\n')
+  await stage(run, root, ['added.md'])
+
+  const entry = (await snapshotOf()).staged.find(one => one.path === 'added.md')
+  assert.ok(entry)
+  assert.equal(entry.status, 'A')
+
+  const view = await readFileDiff(run, root, entry, 'staged')
+  assert.deepEqual(view, {
+    kind: 'hunks',
+    source: '@@ -0,0 +1,3 @@\n+# Title\n+\n+Body',
+    isCut: false,
+  })
+})
+
+test('a deleted file shows the whole old file as removed lines', async () => {
+  await seed()
+  unlinkSync(join(root, 'gone.txt'))
+
+  const unstagedEntry = (await snapshotOf()).changes.find(one => one.path === 'gone.txt')
+  assert.ok(unstagedEntry)
+  assert.equal(unstagedEntry.status, 'D')
+  const expected = { kind: 'hunks', source: '@@ -1,2 +0,0 @@\n-old line 1\n-old line 2', isCut: false }
+  assert.deepEqual(await readFileDiff(run, root, unstagedEntry, 'changes'), expected)
+
+  await stage(run, root, ['gone.txt'])
+  const stagedEntry = (await snapshotOf()).staged.find(one => one.path === 'gone.txt')
+  assert.ok(stagedEntry)
+  assert.equal(stagedEntry.status, 'D')
+  assert.deepEqual(await readFileDiff(run, root, stagedEntry, 'staged'), expected)
+})
+
+test('a binary file shows "Binary file" in every case', async () => {
+  await seed()
+  write('image.bin', Buffer.from([9, 0, 8, 0, 7]))
+  write('new.bin', Buffer.from([0, 0, 1, 2]))
+
+  let snap = await snapshotOf()
+  const modified = snap.changes.find(one => one.path === 'image.bin')
+  const untracked = snap.changes.find(one => one.path === 'new.bin')
+  assert.ok(modified && untracked)
+  assert.equal(modified.isBinary, true)
+  assert.equal(untracked.isBinary, true)
+  assert.deepEqual(await readFileDiff(run, root, modified, 'changes'), { kind: 'binary' })
+  assert.deepEqual(await readFileDiff(run, root, untracked, 'changes'), { kind: 'binary' })
+
+  await stageAll(run, root)
+  snap = await snapshotOf()
+  for (const entry of snap.staged) {
+    assert.deepEqual(await readFileDiff(run, root, entry, 'staged'), { kind: 'binary' })
+  }
+})
+
+test('an empty new file shows a note in place of a diff', async () => {
+  await seed()
+  write('empty.txt', '')
+  const entry = (await snapshotOf()).changes.find(one => one.path === 'empty.txt')
+  assert.ok(entry)
+  assert.deepEqual(await readFileDiff(run, root, entry, 'changes'), { kind: 'note', text: 'Empty file' })
+})
+
+test('a file name with pathspec magic is staged as that file alone', async () => {
+  await seed()
+  write(':odd*.txt', 'odd\n')
+  write('other.txt', 'other\n')
+
+  const staged = await stage(run, root, [':odd*.txt'])
+  assert.ok(staged.ok, staged.ok ? '' : staged.error)
+
+  const snap = await snapshotOf()
+  assert.deepEqual(snap.staged.map(one => one.path), [':odd*.txt'])
+  assert.ok(snap.changes.some(one => one.path === 'other.txt'))
+})
+
+test('stage, unstage, stage all and unstage all change the index only', async () => {
+  await seed()
+  write('keep.txt', 'changed\n')
+  write('fresh.txt', 'fresh\n')
+
+  await stage(run, root, ['keep.txt'])
+  assert.deepEqual((await snapshotOf()).staged.map(one => one.path), ['keep.txt'])
+
+  const snap = await snapshotOf()
+  await unstage(run, root, snap.head, ['keep.txt'])
+  assert.deepEqual((await snapshotOf()).staged, [])
+
+  await stageAll(run, root)
+  assert.deepEqual((await snapshotOf()).staged.map(one => one.path), ['fresh.txt', 'keep.txt'])
+
+  await unstageAll(run, root, (await snapshotOf()).head)
+  const after = await snapshotOf()
+  assert.deepEqual(after.staged, [])
+  assert.deepEqual(after.changes.map(one => `${one.status} ${one.path}`), ['U fresh.txt', 'M keep.txt'])
+  assert.equal(await git('show', ':keep.txt'), 'one\ntwo\nthree\n')
+})
+
+test('unstaging works before the first commit, and keeps the files', async () => {
+  write('a.txt', 'a\n')
+  write('b.txt', 'b\n')
+  await stageAll(run, root)
+  write('a.txt', 'a changed\n')
+
+  let snap = await snapshotOf()
+  assert.equal(snap.head, null)
+  const one = await unstage(run, root, snap.head, ['a.txt'])
+  assert.ok(one.ok, one.ok ? '' : one.error)
+  snap = await snapshotOf()
+  assert.deepEqual(snap.staged.map(entry => entry.path), ['b.txt'])
+
+  const all = await unstageAll(run, root, snap.head)
+  assert.ok(all.ok, all.ok ? '' : all.error)
+  snap = await snapshotOf()
+  assert.deepEqual(snap.staged, [])
+  assert.deepEqual(snap.changes.map(entry => `${entry.status} ${entry.path}`), ['U a.txt', 'U b.txt'])
+})
+
+test('commit commits only what is staged and names the new commit', async () => {
+  await seed()
+  write('keep.txt', 'staged\n')
+  write('fresh.txt', 'not staged\n')
+  await stage(run, root, ['keep.txt'])
+  const before = (await snapshotOf()).head
+
+  const made = await commit(run, root, 'Change keep.txt\n\nBody line.')
+  assert.ok(made.ok, made.ok ? '' : made.error)
+  assert.equal(made.value.subject, 'Change keep.txt')
+  assert.match(made.value.short, /^[0-9a-f]{7,}$/)
+
+  const after = await snapshotOf()
+  assert.deepEqual(after.staged, [])
+  assert.deepEqual(after.changes.map(one => one.path), ['fresh.txt'])
+  assert.equal(await git('log', '-1', '--format=%B'), 'Change keep.txt\n\nBody line.\n\n')
+
+  const seen = await newCommitSince(run, root, before, after.head)
+  assert.equal(seen?.short, made.value.short)
+})
+
+test('a failing pre-commit hook fails the commit with its output', async () => {
+  await seed()
+  write('keep.txt', 'staged\n')
+  await stage(run, root, ['keep.txt'])
+  writeFileSync(join(root, '.git/hooks/pre-commit'), '#!/bin/sh\necho "lint failed: keep.txt" >&2\nexit 1\n', { mode: 0o755 })
+
+  const made = await commit(run, root, 'Should fail')
+  assert.equal(made.ok, false)
+  assert.ok(!made.ok)
+  assert.match(made.error, /lint failed: keep\.txt/)
+})
+
+test('a commit with nothing staged fails with git\'s message', async () => {
+  await seed()
+  const made = await commit(run, root, 'Nothing')
+  assert.ok(!made.ok)
+  assert.match(made.error, /nothing (added )?to commit|no changes added/)
+})
+
+test('a checkout is not taken for a new commit', async () => {
+  await seed()
+  const first = (await snapshotOf()).head
+  write('keep.txt', 'two\n')
+  await git('commit', '-qam', 'second')
+  const second = (await snapshotOf()).head
+  await git('checkout', '-q', '--detach', first ?? '')
+
+  assert.equal(await newCommitSince(run, root, second, first), null)
+})
+
+test('the commit prompt holds the staged files and the staged diff', async () => {
+  await seed()
+  write('keep.txt', 'one\nTWO\nthree\n')
+  write('notes.md', '```\ncode\n```\n')
+  await stageAll(run, root)
+
+  const snap = await snapshotOf()
+  const diff = await readStagedDiff(run, root)
+  assert.ok(diff.ok)
+  const prompt = commitPrompt(snap.staged, diff.value)
+
+  assert.match(prompt, /Write a concise commit message/)
+  assert.match(prompt, /commit only the staged changes/)
+  assert.match(prompt, /Do not stage, unstage, or edit any file\./)
+  assert.match(prompt, /^M {2}keep\.txt \(\+1 -1\)$/m)
+  assert.match(prompt, /^A {2}notes\.md \(\+3 -0\)$/m)
+  assert.match(prompt, /^````diff$/m)
+  assert.ok(prompt.includes(diff.value.trimEnd()))
+})
+
+test('the module never runs a command outside stage, unstage, commit and reads', () => {
+  const forbidden = ['push', 'reset', 'checkout', 'stash', 'clean', 'rm', '--amend', '--no-verify', '--hard', '--force', '-f']
+  const allowed = ['add', 'commit', 'diff', 'hash-object', 'log', 'restore', 'rev-list', 'rev-parse', 'status']
+  const subcommandOf = (argv: readonly string[]) =>
+    argv.find((arg, index) => index > 0 && /^[a-z][a-z-]*$/.test(arg) && argv[index - 1] !== '-c')
+
+  assert.ok(ran.length > 0)
+  assert.deepEqual(ran.filter(argv => argv.some(arg => forbidden.includes(arg))), [])
+  for (const argv of ran) {
+    assert.ok(allowed.includes(subcommandOf(argv) ?? ''), `unexpected: ${argv.join(' ')}`)
+  }
+})

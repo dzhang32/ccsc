@@ -1,0 +1,6 @@
+{
+  "name": "dz-diff",
+  "description": "A source control pane beside the transcript, like VS Code's: stage and unstage files, read their diffs, and commit with your own message or one that Claude writes.",
+  "author": { "name": "dzhang32" },
+  "types": "./types/index.d.ts"
+}

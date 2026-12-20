@@ -1,0 +1,74 @@
+/**
+ * dz-diff's data types and its `$.state` contract.
+ */
+
+/**
+ * A file's status letter: M modified, A added, D deleted, U untracked, ! conflict.
+ */
+export type FileStatus = 'M' | 'A' | 'D' | 'U' | '!'
+
+/**
+ * The list a file is in: "Staged Changes" or "Changes".
+ */
+export type Section = 'staged' | 'changes'
+
+/**
+ * One file in a list, with its line counts. A count is null when it is not known.
+ */
+export type FileEntry = {
+  path: string
+  status: FileStatus
+  added: number | null
+  removed: number | null
+  isBinary: boolean
+}
+
+/**
+ * The repository as one read of `git status` saw it.
+ */
+export type Snapshot = {
+  root: string
+  branch: string
+  /** The full HEAD commit id, or null before the first commit. */
+  head: string | null
+  staged: FileEntry[]
+  changes: FileEntry[]
+}
+
+/**
+ * What the diff area shows for one file.
+ */
+export type DiffView =
+  | { kind: 'hunks'; source: string; isCut: boolean }
+  | { kind: 'text'; source: string }
+  | { kind: 'binary' }
+  | { kind: 'note'; text: string }
+  | { kind: 'error'; text: string }
+
+export type Selection = { path: string; section: Section }
+
+export type Notice = { tone: 'ok' | 'error' | 'info'; text: string }
+
+/**
+ * Everything the pane draws, except the commit message.
+ */
+export type PaneData = {
+  snapshot: Snapshot | null
+  /** Set when the repository cannot be read, with git's output. */
+  loadError: string | null
+  isLoading: boolean
+  selected: Selection | null
+  diff: (Selection & { view: DiffView }) | null
+  notice: Notice | null
+  /** What runs now, such as "Committing…". */
+  busy: string | null
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    'dz-diff': {
+      pane: Shaped<PaneData>
+      message: string
+    }
+  }
+}

@@ -1,0 +1,303 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+import { fakeGit, ROOT, STATUS, subcommandOf } from './fake-git.ts'
+import type { Answer } from './fake-git.ts'
+
+const PANE = {
+  plugin: 'dz-diff',
+  component: 'Pane',
+  requestId: 'dz-diff',
+  props: {
+    title: 'dz-diff',
+    isFocused: false,
+    bodyColumns: 80,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 40 },
+    view: {},
+  },
+} as const
+
+const SURFACES = ['terminal', 'desktop'] as const
+
+/** The only git subcommands dz-diff may run. */
+const ALLOWED = ['rev-parse', 'status', 'diff', 'add', 'restore', 'hash-object', 'commit', 'log', 'rev-list']
+
+/**
+ * Starts a session with a fake git beneath, and runs /dz-diff.
+ */
+async function setup(
+  $: Engine,
+  on: On,
+  override?: (argv: readonly string[], stdin?: string) => Answer | undefined,
+) {
+  const git = fakeGit(override)
+  const prompts: string[] = []
+  const clock = mock.clock(on)
+
+  on('command.register', () => ({ value: { command: 'dz-diff' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('process.run', (_, e) => ({
+    value: { ...git.answer(e.argv, e.init?.stdin), isStdoutTruncated: false, isStderrTruncated: false },
+  }))
+  on('prompt.submit', (_, e) => {
+    prompts.push(e.text)
+    return { text: e.text }
+  })
+
+  await $.session.start({ cwd: ROOT, surface: 'desktop', isInteractive: true })
+  const opened = await $.command.run({
+    command: 'dz-diff',
+    args: '',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: true, columns: 200 },
+  })
+
+  const statusReads = () => git.calls.filter(call => subcommandOf(call) === 'status').length
+  const commits = () => git.calls.filter(call => subcommandOf(call) === 'commit')
+
+  return { git, prompts, clock, opened, statusReads, commits }
+}
+
+test('/dz-diff opens the pane and lists both sections with status and counts', async ($, on) => {
+  const { opened, git } = await setup($, on)
+  expect(opened).toEqual({ text: 'Opened the dz-diff pane.' })
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+
+    expect(await ui.find({ type: 'Text', text: 'Staged Changes' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Changes$/ })).toBeDefined()
+
+    // Status letters, on the keyboard Button of each row.
+    expect((await ui.find({ key: 'open:staged:src/app.ts' }))?.text).toBe('M')
+    expect((await ui.find({ key: 'open:staged:docs/new.md' }))?.text).toBe('A')
+    expect((await ui.find({ key: 'open:changes:old.txt' }))?.text).toBe('D')
+    expect((await ui.find({ key: 'open:changes:notes.txt' }))?.text).toBe('U')
+
+    // Line counts.
+    expect(await ui.find({ type: 'Text', text: '+1 −1' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '+0 −2' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: 'binary' })).toBeDefined()
+
+    // Each file name links to the file, so Cmd+click opens it.
+    const link = await ui.find({ key: 'link:changes:notes.txt' })
+    expect(link?.text).toContain('(file:///repo/notes.txt)')
+
+    // Per-file and per-section buttons; no discard button anywhere.
+    expect(await ui.find({ key: 'stage:notes.txt' })).toBeDefined()
+    expect(await ui.find({ key: 'unstage:src/app.ts' })).toBeDefined()
+    expect(await ui.find({ key: 'stage-all' })).toBeDefined()
+    expect(await ui.find({ key: 'unstage-all' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', text: /discard|revert/i })).toBeUndefined()
+
+    await ui.unmount()
+  }
+
+  expect(git.calls.every(call => ALLOWED.includes(subcommandOf(call) ?? ''))).toBe(true)
+})
+
+test('a plain click on a file name shows its staged diff', async ($, on) => {
+  await setup($, on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await ui.press({ key: 'link:staged:src/app.ts', link: { href: 'file:///repo/src/app.ts' } })
+
+  const code = await ui.find({ type: 'Code' })
+  expect(code?.text).toBe('@@ -1,2 +1,2 @@\n-const a = 1\n+const a = 2\n export { a }')
+  await ui.unmount()
+})
+
+test('an untracked file shows the whole file as added lines', async ($, on) => {
+  const { git } = await setup($, on)
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'open:changes:notes.txt' })
+
+    expect((await ui.find({ type: 'Code' }))?.text).toBe('@@ -0,0 +1,2 @@\n+first note\n+second note')
+    await ui.unmount()
+  }
+
+  const read = git.calls.find(call => call.argv.includes('--no-index') && !call.argv.includes('--numstat'))
+  expect(read?.argv.slice(-3)).toEqual(['--', '/dev/null', 'notes.txt'])
+})
+
+test('a newly added file shows the whole file as added lines', async ($, on) => {
+  await setup($, on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'open:staged:docs/new.md' })
+
+  expect((await ui.find({ type: 'Code' }))?.text).toBe('@@ -0,0 +1,2 @@\n+# New\n+text')
+  await ui.unmount()
+})
+
+test('a deleted file shows the whole old file as removed lines', async ($, on) => {
+  await setup($, on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'open:changes:old.txt' })
+
+  expect((await ui.find({ type: 'Code' }))?.text).toBe('@@ -1,2 +0,0 @@\n-gone 1\n-gone 2')
+  await ui.unmount()
+})
+
+test('a binary file shows "Binary file" in place of a diff', async ($, on) => {
+  await setup($, on)
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'open:changes:logo.png' })
+
+    expect(await ui.find({ type: 'Text', text: 'Binary file' })).toBeDefined()
+    expect(await ui.find({ type: 'Code' })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
+test('+ stages a file, − unstages one, and each refreshes the pane', async ($, on) => {
+  const { git, statusReads } = await setup($, on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  const before = statusReads()
+  await ui.press({ key: 'stage:notes.txt' })
+  expect(git.calls.some(call => call.argv.join(' ') === 'git --literal-pathspecs add -A -- notes.txt')).toBe(true)
+  expect(statusReads()).toBe(before + 1)
+
+  await ui.press({ key: 'unstage:docs/new.md' })
+  expect(
+    git.calls.some(call => call.argv.join(' ') === 'git --literal-pathspecs restore --staged --source=HEAD -- docs/new.md'),
+  ).toBe(true)
+  expect(statusReads()).toBe(before + 2)
+  await ui.unmount()
+})
+
+test('Stage all and Unstage all act on the whole repository', async ($, on) => {
+  const { git } = await setup($, on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'stage-all' })
+  await ui.press({ key: 'unstage-all' })
+
+  const lines = git.calls.map(call => call.argv.join(' '))
+  expect(lines).toContain('git add -A -- :/')
+  expect(lines).toContain('git restore --staged --source=HEAD -- :/')
+  await ui.unmount()
+})
+
+test('a typed message commits directly and shows the new short hash', async ($, on) => {
+  const { commits, prompts } = await setup($, on)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.input({ key: 'message', text: 'Fix the thing', kind: 'change' })
+  expect((await ui.find({ key: 'commit' }))?.text).toBe('Commit')
+  await ui.press({ key: 'commit' })
+
+  expect(commits().map(call => [call.argv.join(' '), call.stdin])).toEqual([['git commit -F -', 'Fix the thing']])
+  expect(prompts).toEqual([])
+  expect(await ui.find({ type: 'Text', text: 'Committed bbbbbbb: Fix the thing' })).toBeDefined()
+  expect((await ui.find({ key: 'message' }))?.text ?? '').toBe('')
+  await ui.unmount()
+})
+
+test('Enter in the message box commits a typed message', async ($, on) => {
+  const { commits } = await setup($, on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.input({ key: 'message', text: '' })
+  expect(commits()).toEqual([])
+
+  await ui.input({ key: 'message', text: 'From Enter' })
+  expect(commits().map(call => call.stdin)).toEqual(['From Enter'])
+  await ui.unmount()
+})
+
+test('an empty message sends the staged files and diff to Claude, and runs no commit', async ($, on) => {
+  const { commits, prompts } = await setup($, on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  expect((await ui.find({ key: 'commit' }))?.text).toBe('Commit with Claude')
+  await ui.press({ key: 'commit' })
+
+  expect(commits()).toEqual([])
+  expect(prompts.length).toBe(1)
+  const text = prompts[0] ?? ''
+  expect(text).toContain('Write a concise commit message')
+  expect(text).toContain('commit only the staged changes')
+  expect(text).toContain('Do not stage, unstage, or edit any file.')
+  expect(text).toContain('M  src/app.ts (+1 -1)')
+  expect(text).toContain('A  docs/new.md (+2 -0)')
+  expect(text).toContain('+const a = 2')
+  expect(text).toContain('+# New')
+  expect(text).not.toContain('notes.txt')
+  expect(await ui.find({ type: 'Text', text: /Sent the staged changes to Claude/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('Commit does nothing when nothing is staged', async ($, on) => {
+  const noStaged = STATUS.replace('1 MM ', '1 .M ').replace('1 A. N... 000000 100644 100644 0000000 3333333 docs/new.md\0', '')
+  const { commits, prompts } = await setup($, on, argv => (argv.includes('status') ? { exitCode: 0, stdout: noStaged, stderr: '' } : undefined))
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: 'Staged Changes' })).toBeUndefined()
+
+    await ui.input({ key: 'message', text: 'Anything', kind: 'change' })
+    await ui.press({ key: 'commit' })
+    expect(await ui.find({ type: 'Text', text: /Nothing is staged/ })).toBeDefined()
+    await ui.unmount()
+  }
+
+  expect(commits()).toEqual([])
+  expect(prompts).toEqual([])
+})
+
+test('a failed git command shows git\'s error output in the pane', async ($, on) => {
+  await setup($, on, argv =>
+    argv.includes('commit') ? { exitCode: 1, stdout: '', stderr: 'pre-commit: lint failed in src/app.ts' } : undefined,
+  )
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await ui.input({ key: 'message', text: 'Will fail', kind: 'change' })
+  await ui.press({ key: 'commit' })
+
+  expect(await ui.find({ type: 'Text', text: 'pre-commit: lint failed in src/app.ts' })).toBeDefined()
+  // The message stays, so the person can try again.
+  expect((await ui.find({ key: 'message' }))?.text).toBe('Will fail')
+  await ui.unmount()
+})
+
+test('outside a git repository the pane says so, with git\'s output', async ($, on) => {
+  await setup($, on, argv =>
+    argv.includes('--show-toplevel')
+      ? { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository (or any of the parent directories): .git' }
+      : undefined,
+  )
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  expect(await ui.find({ type: 'Text', text: /cannot read a git repository/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /fatal: not a git repository/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the pane refreshes after Claude edits a file or runs a shell command', async ($, on) => {
+  // The engine's own tool run, beneath the plugin.
+  on('tool.call', () => ({ result: {} }))
+  const { clock, statusReads } = await setup($, on)
+
+  const start = statusReads()
+
+  await $.tool.call({ tool: 'Edit', file_path: `${ROOT}/src/app.ts`, old_string: 'a', new_string: 'b' })
+  await clock.advance(300)
+  expect(statusReads()).toBe(start + 1)
+
+  await $.tool.call({ tool: 'Bash', command: 'npm run format' })
+  await clock.advance(300)
+  expect(statusReads()).toBe(start + 2)
+
+  // A read-only tool changes nothing, so it does not refresh.
+  await $.tool.call({ tool: 'Read', file_path: `${ROOT}/src/app.ts` })
+  await clock.advance(300)
+  expect(statusReads()).toBe(start + 2)
+})

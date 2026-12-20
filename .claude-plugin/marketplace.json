@@ -1,0 +1,14 @@
+{
+  "name": "dz-claude-mods",
+  "description": "dzhang32's Claude Code mods.",
+  "owner": {
+    "name": "dzhang32"
+  },
+  "plugins": [
+    {
+      "name": "dz-diff",
+      "source": "./plugins/dz-diff",
+      "description": "A source control pane beside the transcript, like VS Code's: stage, unstage, read diffs, and commit."
+    }
+  ]
+}
