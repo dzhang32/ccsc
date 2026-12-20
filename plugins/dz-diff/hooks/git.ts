@@ -110,6 +110,44 @@ export async function findRoot(run: Run, cwd?: string): Promise<Outcome<string>>
   return found.ok ? { ok: true, value: found.value.trim() } : found
 }
 
+export type Repo = {
+  /** The repository's top folder. */
+  root: string
+  /** The session folder's place in it, such as `src/` (empty at the top). */
+  prefix: string
+}
+
+/**
+ * The repository that holds `cwd` (the session's folder when absent), and
+ * where `cwd` sits in it.
+ */
+export async function findRepo(run: Run, cwd?: string): Promise<Outcome<Repo>> {
+  const found = await runGit(
+    run,
+    [...READ, 'rev-parse', '--show-toplevel', '--show-prefix'],
+    cwd === undefined ? {} : { cwd },
+  )
+  if (!found.ok) return found
+
+  const [root = '', prefix = ''] = found.value.split('\n')
+
+  return { ok: true, value: { root: root.trim(), prefix: prefix.trim() } }
+}
+
+/**
+ * A repository path as seen from the session's folder: `src/a.ts` from
+ * `src/` is `a.ts`, and `docs/b.md` from `src/` is `../docs/b.md`.
+ */
+export function pathFrom(prefix: string, path: string): string {
+  const from = prefix.split('/').filter(part => part !== '')
+  const to = path.split('/')
+  let same = 0
+
+  while (same < from.length && same < to.length - 1 && from[same] === to[same]) same += 1
+
+  return [...from.slice(same).map(() => '..'), ...to.slice(same)].join('/')
+}
+
 /**
  * Removes the control characters a drawing refuses: all but tab and newline.
  */
@@ -231,7 +269,7 @@ async function countUntracked(run: Run, root: string, path: string): Promise<Lin
   }
 }
 
-async function mapLimited<T, R>(
+export async function mapLimited<T, R>(
   items: readonly T[],
   limit: number,
   fn: (item: T) => Promise<R>,
@@ -606,17 +644,24 @@ export function commitPrompt(staged: readonly FileEntry[], diff: string): string
 }
 
 /**
- * A `file://` URL for a file in the repository, for a link that opens it.
+ * A cheap fingerprint of the repository's state, for polling: the repository
+ * and the session folder's place in it, `git status`, and the unstaged line
+ * counts (which change when a file that is already modified changes again).
  */
-export function fileUrlOf(root: string, path: string): string {
-  const absolute = `${root.replace(/\/+$/, '')}/${path}`
+export async function readFingerprint(run: Run): Promise<string> {
+  const repo = await findRepo(run)
+  if (!repo.ok) return `error:${repo.error}`
 
-  return `file://${encodeURI(absolute).replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/#/g, '%23').replace(/\?/g, '%3F')}`
-}
+  const init = { cwd: repo.value.root }
+  const [status, numstat] = await Promise.all([
+    runGit(run, [...READ, 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', '--no-renames'], init),
+    runGit(run, [...DIFF, 'diff', '--numstat', '-z', ...DIFF_FLAGS], init),
+  ])
 
-/**
- * Escapes the characters Markdown reads as markup, so a path shows as typed.
- */
-export function escapeMarkdown(text: string): string {
-  return text.replace(/[\\`*_{}[\]()#+\-.!|<>~]/g, char => `\\${char}`)
+  return [
+    repo.value.root,
+    repo.value.prefix,
+    status.ok ? status.value : `error:${status.error}`,
+    numstat.ok ? numstat.value : `error:${numstat.error}`,
+  ].join('\u0001')
 }

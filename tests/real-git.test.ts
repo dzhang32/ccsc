@@ -13,7 +13,9 @@ import { afterEach, beforeEach, test } from 'node:test'
 import {
   commit,
   commitPrompt,
+  findRepo,
   newCommitSince,
+  pathFrom,
   readFileDiff,
   readSnapshot,
   readStagedDiff,
@@ -339,6 +341,28 @@ test('the commit prompt holds the staged files and the staged diff', async () =>
   assert.match(prompt, /^A {2}notes\.md \(\+3 -0\)$/m)
   assert.match(prompt, /^````diff$/m)
   assert.ok(prompt.includes(diff.value.trimEnd()))
+})
+
+test('findRepo gives the top folder and the session folder\'s place in it', async () => {
+  await seed()
+  mkdirSync(join(root, 'src', 'deep'), { recursive: true })
+
+  const top = await findRepo(run, root)
+  assert.ok(top.ok)
+  assert.equal(top.value.prefix, '')
+
+  const deep = await findRepo(run, join(root, 'src', 'deep'))
+  assert.ok(deep.ok)
+  assert.equal(deep.value.prefix, 'src/deep/')
+  assert.equal(deep.value.root, top.value.root)
+})
+
+test('pathFrom gives a repository path as seen from the session folder', () => {
+  assert.equal(pathFrom('', 'src/a.ts'), 'src/a.ts')
+  assert.equal(pathFrom('src/', 'src/a.ts'), 'a.ts')
+  assert.equal(pathFrom('src/', 'docs/b.md'), '../docs/b.md')
+  assert.equal(pathFrom('src/deep/', 'src/c.ts'), '../c.ts')
+  assert.equal(pathFrom('src/', 'src'), '../src')
 })
 
 test('the module never runs a command outside stage, unstage, commit and reads', () => {

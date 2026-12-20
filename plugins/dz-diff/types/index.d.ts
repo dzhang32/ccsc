@@ -62,6 +62,8 @@ export type PaneData = {
   notice: Notice | null
   /** What runs now, such as "Committing…". */
   busy: string | null
+  /** The session folder's place in the repository, such as `src/`. */
+  cwdPrefix: string
 }
 
 declare module 'claude-code' {

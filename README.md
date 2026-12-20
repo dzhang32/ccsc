@@ -9,7 +9,7 @@ A plugin marketplace for Claude Code mods. It holds one mod: **dz-diff**.
 - A message box and a **Commit** button at the top.
 - A **Staged Changes** list and a **Changes** list. Each file shows its status (`M` modified, `A` added, `D` deleted, `U` untracked, `!` conflict) and its `+`/`−` line counts.
 - Click a file name to see its diff below the lists. Cmd+click a file name to open the file.
-- `+` stages a file and `−` unstages it. **Stage all** and **Unstage all** sit on the list headers. There are no discard or revert buttons.
+- **+ Stage** stages a file and **− Unstage** unstages it. **Stage all** and **Unstage all** sit on the list headers. There are no discard or revert buttons.
 
 ### Diffs
 
@@ -27,7 +27,9 @@ A plugin marketplace for Claude Code mods. It holds one mod: **dz-diff**.
 
 ### Refresh
 
-The pane reads the repository again when Claude edits a file or runs a shell command, at the end of each turn, and after each stage, unstage, or commit. The **Refresh** button reads it on demand. If a git command fails, the pane shows git's error output.
+The pane reads the repository again when Claude edits a file or runs a shell command, at the end of each turn, and after each stage, unstage, or commit. While it is open, it also checks the repository every 2 seconds, so changes from your editor or a terminal show too. It follows the session into another repository or worktree. The **Refresh** button reads it on demand. If a git command fails, the pane shows git's error output.
+
+After each refresh, the pane reads every file's diff in the background, so a click on a file shows its diff at once.
 
 ### Safety
 
@@ -85,7 +87,8 @@ To get later commits, run `claude plugin marketplace update dz-claude-mods` and 
 
 - In the terminal, the pane docks beside the transcript only in the fullscreen layout. Otherwise it opens above the prompt.
 - In the terminal, a plain click on a file name shows its diff only in the fullscreen layout, because only that layout sends clicks to the pane. Outside it, use the status letter at the start of each row: Tab to it and press Enter.
-- In the terminal, Cmd+click opens the file through your terminal's link handling, usually in the file's default app. In the desktop app, Cmd+click opens the file in the app.
+- In the fullscreen terminal, a plain click on a file name waits a moment to rule out a double-click. A click on the status letter skips that wait.
+- Each file name is a path, relative to the session's folder. Cmd+click asks Claude Code to show the file, as it does for a file path in a reply. A deleted file has no file to open.
 
 ## Develop
 

@@ -82,9 +82,15 @@ test('/dz-diff opens the pane and lists both sections with status and counts', a
     expect(await ui.find({ type: 'Text', text: '+0 −2' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'binary' })).toBeDefined()
 
-    // Each file name links to the file, so Cmd+click opens it.
-    const link = await ui.find({ key: 'link:changes:notes.txt' })
-    expect(link?.text).toContain('(file:///repo/notes.txt)')
+    // Each file name is a path in Markdown, which Cmd+click opens.
+    expect((await ui.find({ key: 'link:changes:notes.txt' }))?.text).toBe('`notes.txt`')
+    expect((await ui.find({ key: 'link:staged:src/app.ts' }))?.text).toBe('`src/app.ts`')
+    // A deleted file has nothing to open: its name is a plain button.
+    expect((await ui.find({ key: 'link:changes:old.txt' }))?.text).toBe('old.txt')
+
+    // The stage buttons are full buttons with words.
+    expect((await ui.find({ key: 'stage:notes.txt' }))?.text).toBe('+ Stage')
+    expect((await ui.find({ key: 'unstage:src/app.ts' }))?.text).toBe('− Unstage')
 
     // Per-file and per-section buttons; no discard button anywhere.
     expect(await ui.find({ key: 'stage:notes.txt' })).toBeDefined()
@@ -322,9 +328,56 @@ test('Refresh follows the session into another repository', async ($, on) => {
   await ui.press({ key: 'refresh' })
 
   expect(await ui.find({ key: 'open:staged:src/app.ts' })).toBeUndefined()
-  expect((await ui.find({ key: 'link:changes:other.txt' }))?.text).toContain('(file:///repo-worktree/other.txt)')
+  expect((await ui.find({ key: 'link:changes:other.txt' }))?.text).toBe('`other.txt`')
   expect(await ui.find({ type: 'Text', text: /feature/ })).toBeDefined()
   // The old file's diff is gone with the old repository.
   expect(await ui.find({ type: 'Code' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a click on a file shows its diff with no git call, once diffs are read ahead', async ($, on) => {
+  const { git } = await setup($, on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const diffReads = () => git.calls.filter(call => call.argv.includes('diff') && !call.argv.includes('--numstat')).length
+
+  const before = diffReads()
+  await ui.press({ key: 'open:changes:old.txt' })
+  await ui.press({ key: 'open:staged:docs/new.md' })
+
+  expect(diffReads()).toBe(before)
+  expect((await ui.find({ type: 'Code' }))?.text).toBe('@@ -0,0 +1,2 @@\n+# New\n+text')
+  await ui.unmount()
+})
+
+test('file names show relative to the session folder', async ($, on) => {
+  await setup($, on, argv =>
+    argv.includes('--show-prefix') ? { exitCode: 0, stdout: `${ROOT}\nsrc/\n`, stderr: '' } : undefined,
+  )
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  expect((await ui.find({ key: 'link:staged:src/app.ts' }))?.text).toBe('`app.ts`')
+  expect((await ui.find({ key: 'link:changes:notes.txt' }))?.text).toBe('`../notes.txt`')
+  await ui.unmount()
+})
+
+test('an open pane picks up a change made outside Claude within two seconds', async ($, on) => {
+  const where = { status: STATUS }
+  const { clock, statusReads } = await setup($, on, argv =>
+    argv.includes('status') ? { exitCode: 0, stdout: where.status, stderr: '' } : undefined,
+  )
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  // The first check takes a fingerprint; nothing has changed since.
+  await clock.advance(2000)
+  const settled = statusReads()
+  await clock.advance(2000)
+  expect(statusReads()).toBe(settled + 1)
+  expect(await ui.find({ key: 'open:changes:editor.txt' })).toBeUndefined()
+
+  // The person saves a new file in their editor.
+  where.status = STATUS + '? editor.txt\0'
+  await clock.advance(2000)
+
+  expect(await ui.find({ key: 'open:changes:editor.txt' })).toBeDefined()
   await ui.unmount()
 })

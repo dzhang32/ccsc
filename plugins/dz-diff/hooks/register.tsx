@@ -1,16 +1,17 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { FileEntry, PaneData, Section, Selection } from '../types'
+import type { DiffView, FileEntry, PaneData, Section, Selection, Snapshot } from '../types'
 import {
   commit,
   commitPrompt,
-  escapeMarkdown,
-  fileUrlOf,
-  findRoot,
+  findRepo,
+  mapLimited,
   MAX_DIFF_CHARS,
   newCommitSince,
+  pathFrom,
   readFileDiff,
+  readFingerprint,
   readSnapshot,
   readStagedDiff,
   stage,
@@ -18,7 +19,7 @@ import {
   unstage,
   unstageAll,
 } from './git.ts'
-import type { Outcome, Run } from './git.ts'
+import type { Outcome, Repo, Run } from './git.ts'
 
 const PANE = 'dz-diff'
 const TITLE = 'dz-diff'
@@ -29,6 +30,15 @@ const REFRESH_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'Bash', 'PowerSh
 /** How long the pane waits after a tool call before it refreshes. */
 const REFRESH_DELAY_MS = 300
 
+/** How often an open pane checks the repository for changes made anywhere. */
+const POLL_MS = 2000
+
+/** The most files whose diffs are read ahead after a refresh. */
+const MAX_PREFETCH_FILES = 300
+
+/** The most diff text kept read ahead, in characters. */
+const MAX_PREFETCH_CHARS = 4_000_000
+
 const INITIAL: PaneData = {
   snapshot: null,
   loadError: null,
@@ -37,10 +47,11 @@ const INITIAL: PaneData = {
   diff: null,
   notice: null,
   busy: null,
+  cwdPrefix: '',
 }
 
 // Change the tag when PaneData's fields change: a reload keeps old values.
-const pane = atom({ plugin: 'dz-diff', key: 'pane' } as const, INITIAL, { shape: 'pane-1' })
+const pane = atom({ plugin: 'dz-diff', key: 'pane' } as const, INITIAL, { shape: 'pane-2' })
 const message = atom({ plugin: 'dz-diff', key: 'message' } as const, '')
 
 /**
@@ -53,6 +64,7 @@ type Host = {
   setPane: (fn: (data: PaneData) => PaneData) => Promise<unknown>
   setMessage: (text: string) => Promise<unknown>
   after: (ms: number, fn: () => void) => void
+  every: (ms: number, fn: () => void) => void
 }
 
 /** Sends a prompt to Claude in answer to the person's press. */
@@ -66,14 +78,22 @@ export const register: Register = on => {
   let isAgainDue = false
   /** Every change to the repository runs one at a time, in order. */
   let chain: Promise<unknown> = Promise.resolve()
+  /** Diffs read ahead, so a click on a file shows its diff at once. */
+  let diffCache = new Map<string, DiffView>()
+  /** Counts refreshes, so a read-ahead from an older one is dropped. */
+  let generation = 0
+  let lastFingerprint: string | null = null
+  let isPolling = false
+
+  const cacheKey = (root: string, section: Section, path: string) => `${root}\0${section}\0${path}`
 
   /**
    * The repository of the session's folder now. It is looked up on every
    * refresh, so the pane follows the session into another repository or
    * worktree.
    */
-  function rootOf(io: Host): Promise<Outcome<string>> {
-    return findRoot(io.run)
+  function repoOf(io: Host): Promise<Outcome<Repo>> {
+    return findRepo(io.run)
   }
 
   async function loadDiff(io: Host, selected: Selection): Promise<void> {
@@ -84,6 +104,7 @@ export const register: Register = on => {
     if (!snapshot || !entry) return
 
     const view = await readFileDiff(io.run, snapshot.root, entry, selected.section)
+    diffCache.set(cacheKey(snapshot.root, selected.section, selected.path), view)
 
     await io.setPane(now =>
       now.selected?.path === selected.path && now.selected.section === selected.section
@@ -110,8 +131,36 @@ export const register: Register = on => {
       : null
   }
 
+  /**
+   * Reads every listed file's diff in the background, a few at a time, and
+   * keeps them for clicks. A newer refresh drops an older read-ahead.
+   */
+  async function prefetch(io: Host, snapshot: Snapshot, gen: number): Promise<void> {
+    const items = [
+      ...snapshot.staged.map(entry => ({ entry, section: 'staged' as const })),
+      ...snapshot.changes.map(entry => ({ entry, section: 'changes' as const })),
+    ].slice(0, MAX_PREFETCH_FILES)
+
+    const fresh = new Map<string, DiffView>()
+    let size = 0
+
+    await mapLimited(items, 6, async ({ entry, section }) => {
+      if (gen !== generation || size > MAX_PREFETCH_CHARS || entry.isBinary) {
+        if (entry.isBinary) fresh.set(cacheKey(snapshot.root, section, entry.path), { kind: 'binary' })
+        return
+      }
+
+      const view = await readFileDiff(io.run, snapshot.root, entry, section)
+      size += 'source' in view ? view.source.length : 0
+      fresh.set(cacheKey(snapshot.root, section, entry.path), view)
+    })
+
+    if (gen === generation) diffCache = fresh
+  }
+
   async function readOnce(io: Host): Promise<void> {
-    const found = await rootOf(io)
+    const repo = await repoOf(io)
+    const found: Outcome<string> = repo.ok ? { ok: true, value: repo.value.root } : repo
 
     if (!found.ok) {
       await io.setPane(data => ({
@@ -148,6 +197,7 @@ export const register: Register = on => {
       const kept: PaneData = isSameRepo ? data : { ...data, selected: null, diff: null, notice: null }
       const next: PaneData = {
         ...kept,
+        cwdPrefix: repo.ok ? repo.value.prefix : '',
         snapshot: snapshot.value,
         loadError: null,
         isLoading: false,
@@ -158,7 +208,29 @@ export const register: Register = on => {
       return { ...next, selected, diff: selected ? next.diff : null }
     })
 
+    generation += 1
+    void prefetch(io, snapshot.value, generation)
+
     if (selected) await loadDiff(io, selected)
+  }
+
+  /**
+   * Checks the repository for a change made anywhere (an editor, a terminal,
+   * Claude) and refreshes when it finds one. Cheap: three git reads.
+   */
+  async function poll(io: Host): Promise<void> {
+    if (!isOpen || isPolling || refreshing) return
+
+    isPolling = true
+    try {
+      const fingerprint = await readFingerprint(io.run)
+      if (fingerprint !== lastFingerprint) {
+        lastFingerprint = fingerprint
+        await refresh(io)
+      }
+    } finally {
+      isPolling = false
+    }
   }
 
   /**
@@ -277,6 +349,15 @@ export const register: Register = on => {
   }
 
   async function select(io: Host, selected: Selection): Promise<void> {
+    const root = (await io.getPane()).snapshot?.root
+    const cached = root === undefined ? undefined : diffCache.get(cacheKey(root, selected.section, selected.path))
+
+    // A diff read ahead shows at once, in one redraw.
+    if (cached) {
+      await io.setPane(data => ({ ...data, selected, diff: { ...selected, view: cached } }))
+      return
+    }
+
     await io.setPane(data => ({
       ...data,
       selected,
@@ -297,7 +378,14 @@ export const register: Register = on => {
       after: (ms, fn) => {
         $.clock.after(ms, fn)
       },
+      every: (ms, fn) => {
+        $.clock.every(ms, fn)
+      },
     }
+    const io = host
+    io.every(POLL_MS, () => {
+      void poll(io)
+    })
     await $.command.register({
       name: 'dz-diff',
       description: 'Open a source control pane: stage files, see diffs, and commit',
@@ -354,10 +442,11 @@ export const register: Register = on => {
         consent: 'Pressed Commit in the dz-diff pane with an empty message',
       })
 
-    // The pane can outlive a reload of this module, which forgets it is open.
+    // The pane can outlive a reload of this module, which forgets it is
+    // open: read the repository afresh, as the code or the folder may differ.
     if (!isOpen) {
       isOpen = true
-      if (data.snapshot === null && !data.isLoading) scheduleRefresh()
+      scheduleRefresh()
     }
 
     const snapshot = data.snapshot
@@ -429,29 +518,38 @@ export const register: Register = on => {
     const rowOf = (entry: FileEntry, section: Section) => {
       const isSelected = data.selected?.path === entry.path && data.selected.section === section
       const choose = () => select(io, { path: entry.path, section })
-      const url = snapshot ? fileUrlOf(snapshot.root, entry.path) : ''
-      const link = `[${escapeMarkdown(entry.path)}](${url})`
+      const shown = pathFrom(data.cwdPrefix, entry.path)
+      const ticks = shown.includes('`') ? '`` ' : '`'
+      // A path in Markdown is what Claude Code opens on Cmd+click, as in a
+      // reply. A deleted file has nothing to open, so it gets a plain button.
+      const isGone = entry.status === 'D'
 
       return (
         <Box flexDirection="row" gap={1}>
+          <Text color="suggestion">{isSelected ? '▸' : ' '}</Text>
           <Button key={`open:${section}:${entry.path}`} plain onPress={choose}>
             <Text color={statusColor(entry)} bold>
               {entry.status}
             </Text>
           </Button>
           <Box flexGrow={1}>
-            <Markdown
-              key={`link:${section}:${entry.path}`}
-              text={isSelected ? `**${link}**` : link}
-              pressableLinks={[url]}
-              onLinkPress={choose}
-            />
+            {isGone ? (
+              <Button key={`link:${section}:${entry.path}`} plain onPress={choose}>
+                <Text strikethrough>{shown}</Text>
+              </Button>
+            ) : (
+              <Markdown
+                key={`link:${section}:${entry.path}`}
+                text={`${ticks}${shown}${[...ticks].reverse().join('')}`}
+                onLinkPress={choose}
+              />
+            )}
           </Box>
           <Text dimColor>{countsOf(entry)}</Text>
           {section === 'staged' ? (
-            <Button key={`unstage:${entry.path}`} plain label="−" onPress={() => change(io, 'Unstaging…', (run, r, head) => unstage(run, r, head, [entry.path]))} />
+            <Button key={`unstage:${entry.path}`} label="− Unstage" onPress={() => change(io, 'Unstaging…', (run, r, head) => unstage(run, r, head, [entry.path]))} />
           ) : (
-            <Button key={`stage:${entry.path}`} plain label="+" onPress={() => change(io, 'Staging…', (run, r) => stage(run, r, [entry.path]))} />
+            <Button key={`stage:${entry.path}`} label="+ Stage" onPress={() => change(io, 'Staging…', (run, r) => stage(run, r, [entry.path]))} />
           )}
         </Box>
       )
@@ -476,7 +574,7 @@ export const register: Register = on => {
 
     const diffArea = (() => {
       const selected = data.selected
-      if (!selected) return <Text dimColor>Select a file to see its diff. Cmd+click a file name to open the file.</Text>
+      if (!selected) return <Text dimColor>Click a file name to see its diff. Cmd+click it to open the file.</Text>
 
       const diff = data.diff
       const where = selected.section === 'staged' ? 'staged' : 'working tree'
