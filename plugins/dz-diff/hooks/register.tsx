@@ -60,7 +60,6 @@ type Submit = (text: string) => Promise<{ drop?: string | undefined }>
 
 export const register: Register = on => {
   let host: Host | null = null
-  let root: string | null = null
   let isOpen = false
   let isRefreshDue = false
   let refreshing: Promise<void> | null = null
@@ -68,13 +67,13 @@ export const register: Register = on => {
   /** Every change to the repository runs one at a time, in order. */
   let chain: Promise<unknown> = Promise.resolve()
 
-  async function rootOf(io: Host): Promise<Outcome<string>> {
-    if (root !== null) return { ok: true, value: root }
-
-    const found = await findRoot(io.run)
-    if (found.ok) root = found.value
-
-    return found
+  /**
+   * The repository of the session's folder now. It is looked up on every
+   * refresh, so the pane follows the session into another repository or
+   * worktree.
+   */
+  function rootOf(io: Host): Promise<Outcome<string>> {
+    return findRoot(io.run)
   }
 
   async function loadDiff(io: Host, selected: Selection): Promise<void> {
@@ -135,7 +134,9 @@ export const register: Register = on => {
       return
     }
 
-    const oldHead = before.snapshot?.head
+    // In another repository, the old HEAD, selection and notice mean nothing.
+    const isSameRepo = before.snapshot?.root === found.value
+    const oldHead = isSameRepo ? before.snapshot?.head : undefined
     const made =
       oldHead === undefined
         ? null
@@ -144,12 +145,13 @@ export const register: Register = on => {
     let selected: Selection | null = null
 
     await io.setPane(data => {
+      const kept: PaneData = isSameRepo ? data : { ...data, selected: null, diff: null, notice: null }
       const next: PaneData = {
-        ...data,
+        ...kept,
         snapshot: snapshot.value,
         loadError: null,
         isLoading: false,
-        notice: made ? { tone: 'ok', text: `Committed ${made.short}: ${made.subject}` } : data.notice,
+        notice: made ? { tone: 'ok', text: `Committed ${made.short}: ${made.subject}` } : kept.notice,
       }
       selected = keptSelection(next)
 

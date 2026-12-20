@@ -301,3 +301,30 @@ test('the pane refreshes after Claude edits a file or runs a shell command', asy
   await clock.advance(300)
   expect(statusReads()).toBe(start + 2)
 })
+
+test('Refresh follows the session into another repository', async ($, on) => {
+  const where = { root: ROOT }
+  const otherStatus = ['# branch.oid ' + 'c'.repeat(40), '# branch.head feature', '? other.txt', ''].join('\0')
+
+  await setup($, on, argv => {
+    if (argv.includes('--show-toplevel')) return { exitCode: 0, stdout: `${where.root}\n`, stderr: '' }
+    if (where.root !== ROOT && argv.includes('status')) return { exitCode: 0, stdout: otherStatus, stderr: '' }
+    if (where.root !== ROOT && argv.includes('--numstat') && !argv.includes('--no-index')) return { exitCode: 0, stdout: '', stderr: '' }
+    return undefined
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'open:staged:src/app.ts' })
+  expect(await ui.find({ type: 'Code' })).toBeDefined()
+
+  // The session moves to another worktree, then the person presses Refresh.
+  where.root = '/repo-worktree'
+  await ui.press({ key: 'refresh' })
+
+  expect(await ui.find({ key: 'open:staged:src/app.ts' })).toBeUndefined()
+  expect((await ui.find({ key: 'link:changes:other.txt' }))?.text).toContain('(file:///repo-worktree/other.txt)')
+  expect(await ui.find({ type: 'Text', text: /feature/ })).toBeDefined()
+  // The old file's diff is gone with the old repository.
+  expect(await ui.find({ type: 'Code' })).toBeUndefined()
+  await ui.unmount()
+})
