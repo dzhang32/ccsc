@@ -529,17 +529,17 @@ export const register: Register = on => {
       return (
         <Box flexDirection="row" gap={1}>
           <Text color="suggestion">{isSelected ? '▸' : ' '}</Text>
-          <Box flexGrow={1}>
-            <Button key={`open:${section}:${entry.path}`} plain onPress={choose}>
-              <Text color={statusColor(entry)} bold>
-                {entry.status}
-              </Text>{' '}
-              <Text bold={isSelected} strikethrough={isGone}>
-                {shown}
-              </Text>
-            </Button>
-          </Box>
+          <Button key={`open:${section}:${entry.path}`} plain onPress={choose}>
+            <Text color={statusColor(entry)} bold>
+              {entry.status}
+            </Text>{' '}
+            <Text bold={isSelected} strikethrough={isGone}>
+              {shown}
+            </Text>
+          </Button>
           {isGone ? null : <Markdown key={`file:${section}:${entry.path}`} text={`[↗](${url})`} />}
+          {/* Fills the gap, so the ↗ sits by the name and the counts sit right. */}
+          <Box flexGrow={1} />
           <Text dimColor>{countsOf(entry)}</Text>
           {section === 'staged' ? (
             <Button key={`unstage:${entry.path}`} label="−" onPress={() => change(io, 'Unstaging…', (run, r, head) => unstage(run, r, head, [entry.path]))} />
