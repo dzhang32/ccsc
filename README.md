@@ -4,7 +4,7 @@
 
 ccsc adds a Source Control pane to [Claude Code](https://code.claude.com), like the Source Control view in VS Code. Type `/sc`, and the pane opens beside the transcript. There you can stage files, read their diffs, commit, and push while Claude works.
 
-![The Source Control pane beside a Claude Code transcript](docs/screenshot.png)
+![The Source Control pane: staged and unstaged files with their line counts, and the diff of the selected file](docs/screenshot.png)
 
 ## Features
 
