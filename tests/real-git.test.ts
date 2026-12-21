@@ -16,6 +16,7 @@ import {
   findRepo,
   newCommitSince,
   pathFrom,
+  push,
   readFileDiff,
   readSnapshot,
   readStagedDiff,
@@ -35,7 +36,7 @@ const rawRun: Run = (argv, init = {}) =>
     const [command = 'git', ...args] = argv
     const child = spawn(command, args, {
       cwd: init.cwd,
-      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...init.env },
     })
     let stdout = ''
     let stderr = ''
@@ -365,9 +366,108 @@ test('pathFrom gives a repository path as seen from the session folder', () => {
   assert.equal(pathFrom('src/', 'src'), '../src')
 })
 
-test('the module never runs a command outside stage, unstage, commit and reads', () => {
-  const forbidden = ['push', 'reset', 'checkout', 'stash', 'clean', 'rm', '--amend', '--no-verify', '--hard', '--force', '-f']
-  const allowed = ['add', 'commit', 'diff', 'hash-object', 'log', 'restore', 'rev-list', 'rev-parse', 'status']
+/** A new bare repository to push to, added as `origin` (or `name`). */
+async function addRemote(name = 'origin'): Promise<string> {
+  const remote = mkdtempSync(join(tmpdir(), 'dz-diff-remote-'))
+  await rawRun(['git', 'init', '-q', '--bare', '-b', 'main', remote], {})
+  await git('remote', 'add', name, remote)
+  return remote
+}
+
+async function snapshotNow() {
+  const read = await readSnapshot(run, root)
+  assert.ok(read.ok, read.ok ? '' : read.error)
+  return read.value
+}
+
+test('push publishes a branch with no upstream, then pushes new commits', async () => {
+  await seed()
+  const remote = await addRemote()
+  try {
+    const first = await snapshotNow()
+    assert.equal(first.upstream, null)
+
+    const published = await push(run, root, first, false)
+    assert.deepEqual(published, { ok: true, value: 'origin/main' })
+    assert.deepEqual(ran.at(-1), ['git', 'push', '--set-upstream', 'origin', 'main'])
+
+    const after = await snapshotNow()
+    assert.equal(after.upstream, 'origin/main')
+    assert.equal(after.ahead, 0)
+
+    write('keep.txt', 'changed\n')
+    await git('commit', '-q', '-am', 'two')
+    const ahead = await snapshotNow()
+    assert.equal(ahead.ahead, 1)
+    assert.equal(ahead.behind, 0)
+
+    const pushed = await push(run, root, ahead, false)
+    assert.deepEqual(pushed, { ok: true, value: 'origin/main' })
+    assert.deepEqual(ran.at(-1), ['git', 'push'])
+    assert.equal((await snapshotNow()).ahead, 0)
+
+    const remoteHead = await rawRun(['git', 'rev-parse', 'main'], { cwd: remote })
+    assert.equal(remoteHead.stdout.trim(), ahead.head)
+  } finally {
+    rmSync(remote, { recursive: true, force: true })
+  }
+})
+
+test('push never forces: a branch behind its upstream gets git\'s rejection', async () => {
+  await seed()
+  const remote = await addRemote()
+  try {
+    await git('push', '-q', '-u', 'origin', 'main')
+    // The remote moves on; the local branch makes its own commit.
+    const other = mkdtempSync(join(tmpdir(), 'dz-diff-other-'))
+    await rawRun(['git', 'clone', '-q', remote, other], {})
+    writeFileSync(join(other, 'theirs.txt'), 'theirs\n')
+    await rawRun(['git', 'add', '-A'], { cwd: other })
+    await rawRun(['git', '-c', 'user.name=o', '-c', 'user.email=o@o', 'commit', '-q', '-m', 'theirs'], { cwd: other })
+    await rawRun(['git', 'push', '-q'], { cwd: other })
+    rmSync(other, { recursive: true, force: true })
+
+    write('keep.txt', 'mine\n')
+    await git('commit', '-q', '-am', 'mine')
+    await git('fetch', '-q')
+    const diverged = await snapshotNow()
+    assert.equal(diverged.ahead, 1)
+    assert.equal(diverged.behind, 1)
+
+    const pushed = await push(run, root, diverged, false)
+    assert.equal(pushed.ok, false)
+    assert.match(pushed.ok ? '' : pushed.error, /rejected/)
+  } finally {
+    rmSync(remote, { recursive: true, force: true })
+  }
+})
+
+test('push explains a missing remote, a detached HEAD and an unborn branch', async () => {
+  const unborn = await snapshotNow()
+  const none = await push(run, root, unborn, false)
+  assert.match(none.ok ? '' : none.error, /no commits/)
+
+  await seed()
+  const noRemote = await push(run, root, await snapshotNow(), false)
+  assert.match(noRemote.ok ? '' : noRemote.error, /no remote/)
+
+  await git('checkout', '-q', '--detach')
+  const detached = await push(run, root, await snapshotNow(), false)
+  assert.match(detached.ok ? '' : detached.error, /no branch/)
+})
+
+test('push fails at once in place of asking for a password', async () => {
+  await seed()
+  await git('remote', 'add', 'origin', 'https://127.0.0.1:9/nobody/nothing.git')
+  const started = Date.now()
+  const pushed = await push(run, root, await snapshotNow(), false)
+  assert.equal(pushed.ok, false)
+  assert.ok(Date.now() - started < 20_000)
+})
+
+test('the module never runs a command outside stage, unstage, commit, push and reads', () => {
+  const forbidden = ['reset', 'checkout', 'stash', 'clean', 'rm', '--amend', '--no-verify', '--hard', '--force', '--force-with-lease', '-f', '--delete', '--mirror', '--all', '--tags']
+  const allowed = ['add', 'commit', 'config', 'diff', 'hash-object', 'log', 'push', 'remote', 'restore', 'rev-list', 'rev-parse', 'status']
   const subcommandOf = (argv: readonly string[]) =>
     argv.find((arg, index) => index > 0 && /^[a-z][a-z-]*$/.test(arg) && argv[index - 1] !== '-c')
 
@@ -375,5 +475,13 @@ test('the module never runs a command outside stage, unstage, commit and reads',
   assert.deepEqual(ran.filter(argv => argv.some(arg => forbidden.includes(arg))), [])
   for (const argv of ran) {
     assert.ok(allowed.includes(subcommandOf(argv) ?? ''), `unexpected: ${argv.join(' ')}`)
+  }
+  // A push is plain `git push`, or `git push --set-upstream <remote> <branch>`.
+  for (const argv of ran.filter(argv => subcommandOf(argv) === 'push')) {
+    assert.ok(argv.length === 2 || (argv.length === 5 && argv[2] === '--set-upstream'), argv.join(' '))
+  }
+  // `git config` and `git remote` only read.
+  for (const argv of ran.filter(argv => ['config', 'remote'].includes(subcommandOf(argv) ?? ''))) {
+    assert.ok(argv.at(-1) === 'remote' || argv.includes('--get'), argv.join(' '))
   }
 })

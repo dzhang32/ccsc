@@ -11,6 +11,7 @@ import {
   MAX_DIFF_CHARS,
   newCommitSince,
   pathFrom,
+  push,
   readFileDiff,
   readFingerprint,
   readSnapshot,
@@ -52,7 +53,7 @@ const INITIAL: PaneData = {
 }
 
 // Change the tag when PaneData's fields change: a reload keeps old values.
-const pane = atom({ plugin: 'dz-diff', key: 'pane' } as const, INITIAL, { shape: 'pane-2' })
+const pane = atom({ plugin: 'dz-diff', key: 'pane' } as const, INITIAL, { shape: 'pane-3' })
 const message = atom({ plugin: 'dz-diff', key: 'message' } as const, '')
 
 /**
@@ -66,6 +67,8 @@ type Host = {
   setMessage: (text: string) => Promise<unknown>
   after: (ms: number, fn: () => void) => void
   every: (ms: number, fn: () => void) => void
+  /** The person's own `GIT_SSH_COMMAND`, if set. */
+  getSshCommand: () => Promise<string | undefined>
 }
 
 /** Sends a prompt to Claude in answer to the person's press. */
@@ -302,6 +305,35 @@ export const register: Register = on => {
     return job
   }
 
+  /**
+   * Pushes the current branch on the person's press, and says where to.
+   */
+  function pushNow(io: Host): Promise<void> {
+    const job = chain.then(async () => {
+      const snapshot = (await io.getPane()).snapshot
+      if (!snapshot) return
+
+      if (snapshot.upstream !== null && snapshot.ahead === 0) {
+        await io.setPane(now => ({ ...now, notice: { tone: 'info', text: `Nothing to push: ${snapshot.upstream} has every commit.` } }))
+        return
+      }
+
+      await io.setPane(now => ({ ...now, busy: 'Pushing…', notice: null }))
+      const hasOwnSsh = ((await io.getSshCommand()) ?? '') !== ''
+      const pushed = await push(io.run, snapshot.root, snapshot, hasOwnSsh)
+      await io.setPane(now => ({
+        ...now,
+        busy: null,
+        notice: pushed.ok ? { tone: 'ok', text: `Pushed to ${pushed.value}.` } : { tone: 'error', text: pushed.error },
+      }))
+      await refresh(io)
+    })
+
+    chain = job.catch(() => undefined)
+
+    return job
+  }
+
   async function commitNow(io: Host, submit: Submit, typed: string): Promise<void> {
     const data = await io.getPane()
     const snapshot = data.snapshot
@@ -382,6 +414,7 @@ export const register: Register = on => {
       every: (ms, fn) => {
         $.clock.every(ms, fn)
       },
+      getSshCommand: () => $.env.get('GIT_SSH_COMMAND'),
     }
     const io = host
     io.every(POLL_MS, () => {
@@ -474,6 +507,21 @@ export const register: Register = on => {
       )
     }
 
+    // Push: ↑ commits to send, ↓ commits the upstream has that this
+    // branch lacks. Dim when there is nothing to push or no branch.
+    const snap = data.snapshot
+    const pushLabel = !snap
+      ? 'Push'
+      : snap.upstream === null
+        ? 'Push new branch'
+        : `Push ↑${snap.ahead}${snap.behind > 0 ? ` ↓${snap.behind}` : ''}`
+    const canPush = !!snap && !snap.isDetached && snap.head !== null && (snap.upstream === null || snap.ahead > 0)
+    const pushButton = canPush ? (
+      <Button key="push" label={pushLabel} onPress={() => pushNow(io)} />
+    ) : (
+      <Button key="push" dimColor label={pushLabel} onPress={() => pushNow(io)} />
+    )
+
     const commitBox = (
       <Box flexDirection="column">
         <Input
@@ -496,6 +544,7 @@ export const register: Register = on => {
               onPress={() => commitNow(io, submit, typed)}
             />
           )}
+          {pushButton}
           {data.busy !== null ? <Text dimColor>{data.busy}</Text> : null}
         </Box>
         {data.notice ? (

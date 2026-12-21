@@ -34,14 +34,17 @@ async function setup(
 ) {
   const git = fakeGit(override)
   const prompts: string[] = []
+  const envs: Record<string, string>[] = []
   const clock = mock.clock(on)
 
   on('command.register', () => ({ value: { command: 'dz-diff' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('process.run', (_, e) => ({
-    value: { ...git.answer(e.argv, e.init?.stdin), isStdoutTruncated: false, isStderrTruncated: false },
-  }))
+  on('process.run', (_, e) => {
+    if (e.init?.env) envs.push(e.init.env)
+    return { value: { ...git.answer(e.argv, e.init?.stdin), isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('env.get', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => {
     prompts.push(e.text)
     return { text: e.text }
@@ -58,7 +61,9 @@ async function setup(
   const statusReads = () => git.calls.filter(call => subcommandOf(call) === 'status').length
   const commits = () => git.calls.filter(call => subcommandOf(call) === 'commit')
 
-  return { git, prompts, clock, opened, statusReads, commits }
+  const pushes = () => git.calls.filter(call => subcommandOf(call) === 'push')
+
+  return { git, prompts, envs, clock, opened, statusReads, commits, pushes }
 }
 
 test('/dz-diff opens the pane and lists both sections with status and counts', async ($, on) => {
@@ -379,5 +384,68 @@ test('an open pane picks up a change made outside Claude within two seconds', as
   await clock.advance(2000)
 
   expect(await ui.find({ key: 'open:changes:editor.txt' })).toBeDefined()
+  await ui.unmount()
+})
+
+/** The status of a branch with an upstream, `ahead` and `behind` it. */
+function trackedStatus(ahead: number, behind: number): string {
+  return STATUS.replace('# branch.head main\0', `# branch.head main\0# branch.upstream origin/main\0# branch.ab +${ahead} -${behind}\0`)
+}
+
+test('Push shows the commits to send and runs a plain git push', async ($, on) => {
+  const where = { status: trackedStatus(2, 1) }
+  const { pushes, envs } = await setup($, on, argv =>
+    argv.includes('status') ? { exitCode: 0, stdout: where.status, stderr: '' } : undefined,
+  )
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'push' }))?.text).toBe('Push ↑2 ↓1')
+
+  where.status = trackedStatus(0, 1)
+  await ui.press({ key: 'push' })
+
+  expect(pushes().map(call => call.argv)).toEqual([['git', 'push']])
+  // A push asks for no password: git and ssh fail in place of a prompt.
+  expect(envs.at(-1)).toEqual({ GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' })
+  expect(await ui.find({ text: 'Pushed to origin/main.' })).toBeDefined()
+  expect((await ui.find({ key: 'push' }))?.text).toBe('Push ↑0 ↓1')
+  await ui.unmount()
+})
+
+test('Push publishes a branch with no upstream to origin', async ($, on) => {
+  const { pushes } = await setup($, on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ key: 'push' }))?.text).toBe('Push new branch')
+
+  await ui.press({ key: 'push' })
+
+  expect(pushes().map(call => call.argv)).toEqual([['git', 'push', '--set-upstream', 'origin', 'main']])
+  expect(await ui.find({ text: 'Pushed to origin/main.' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('Push runs nothing when the upstream has every commit', async ($, on) => {
+  const { pushes } = await setup($, on, argv =>
+    argv.includes('status') ? { exitCode: 0, stdout: trackedStatus(0, 0), stderr: '' } : undefined,
+  )
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await ui.press({ key: 'push' })
+
+  expect(pushes()).toEqual([])
+  expect(await ui.find({ text: 'Nothing to push: origin/main has every commit.' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a rejected push shows git\'s error output', async ($, on) => {
+  await setup($, on, argv => {
+    if (argv.includes('status')) return { exitCode: 0, stdout: trackedStatus(1, 1), stderr: '' }
+    if (argv.includes('push')) return { exitCode: 1, stdout: '', stderr: ' ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs\n' }
+    return undefined
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await ui.press({ key: 'push' })
+
+  expect((await ui.find({ text: /failed to push some refs/ }))).toBeDefined()
   await ui.unmount()
 })

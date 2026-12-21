@@ -6,7 +6,7 @@ A plugin marketplace for Claude Code mods. It holds one mod: **dz-diff**.
 
 `/dz-diff` opens a pane beside the transcript that works like the Source Control tab in VS Code.
 
-- A message box and a **Commit** button at the top.
+- A message box, a **Commit** button and a **Push** button at the top.
 - A **Staged Changes** list and a **Changes** list. Each file shows its status (`M` modified, `A` added, `D` deleted, `U` untracked, `!` conflict) and its `+`/`−` line counts.
 - Click a file to see its diff below the lists. Click the `↗` after a name to open the file.
 - `[ + ]` stages a file and `[ − ]` unstages it. **Stage all** and **Unstage all** sit on the list headers. There are no discard or revert buttons.
@@ -25,6 +25,14 @@ A plugin marketplace for Claude Code mods. It holds one mod: **dz-diff**.
 - If nothing is staged, the button is dim and does nothing.
 - After a commit, the pane shows the new commit's short hash. This includes a commit that Claude or a terminal makes.
 
+### Push
+
+- The **Push** button shows the commits to send (`↑2`), and the upstream's commits that the branch lacks (`↓1`).
+- With an upstream, it runs `git push`. Without one, it reads **Push new branch** and runs `git push --set-upstream origin <branch>`. If there is no `origin`, it uses the only remote.
+- If the upstream has every commit, or HEAD is on no branch, the button is dim and runs nothing.
+- A push never asks for a password. If git needs one, the push fails and the pane shows git's error. Set up an ssh agent or a credential helper first.
+- If the upstream has commits the branch lacks, git rejects the push and the pane shows why. dz-diff never forces a push. Pull in a terminal, then push again.
+
 ### Refresh
 
 The pane reads the repository again when Claude edits a file or runs a shell command, at the end of each turn, and after each stage, unstage, or commit. While it is open, it also checks the repository every 2 seconds, so changes from your editor or a terminal show too. It follows the session into another repository or worktree. The **Refresh** button reads it on demand. If a git command fails, the pane shows git's error output.
@@ -33,7 +41,9 @@ After each refresh, the pane reads every file's diff in the background, so a cli
 
 ### Safety
 
-dz-diff only stages (`git add`), unstages (`git restore --staged`), and commits (`git commit`). It never pushes, amends, resets, discards changes, or uses `--no-verify`. Commit hooks run as usual. dz-diff runs git only in the repository of the session's folder.
+dz-diff only stages (`git add`), unstages (`git restore --staged`), commits (`git commit`), and pushes (`git push`) when you press **Push**. It never force-pushes, amends, resets, discards changes, or uses `--no-verify`. dz-diff runs git only in the repository of the session's folder.
+
+Claude Code runs a mod's git commands with the repository's hooks turned off. So a commit or push from the pane's own buttons skips pre-commit and pre-push hooks. A commit through **Commit with Claude** runs in Claude's shell, where hooks run as usual.
 
 ## Install
 

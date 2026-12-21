@@ -31,6 +31,14 @@ export type Snapshot = {
   branch: string
   /** The full HEAD commit id, or null before the first commit. */
   head: string | null
+  /** True when HEAD is on no branch. */
+  isDetached: boolean
+  /** The branch's upstream, such as `origin/main`, or null when it has none. */
+  upstream: string | null
+  /** Commits on the branch that the upstream does not have. */
+  ahead: number
+  /** Commits on the upstream that the branch does not have. */
+  behind: number
   staged: FileEntry[]
   changes: FileEntry[]
 }

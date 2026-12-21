@@ -5,8 +5,9 @@
  * `$.process.run` and the real-git tests pass a child-process runner.
  *
  * Safety: this file only reads, stages (`git add`), unstages
- * (`git restore --staged`) and commits (`git commit`). It never pushes,
- * amends, resets, discards, or skips hooks with `--no-verify`.
+ * (`git restore --staged`), commits (`git commit`) and pushes (`git push`,
+ * on the person's press). It never force-pushes, amends, resets, discards,
+ * or skips hooks with `--no-verify`.
  */
 
 import type {
@@ -17,7 +18,7 @@ import type {
   Snapshot,
 } from '../types'
 
-export type RunInit = { cwd?: string; stdin?: string; timeoutMs?: number }
+export type RunInit = { cwd?: string; stdin?: string; timeoutMs?: number; env?: Record<string, string> }
 
 export type RunResult = { exitCode: number; stdout: string; stderr: string }
 
@@ -36,6 +37,9 @@ export const MAX_COUNTED_UNTRACKED = 200
 
 /** How long a commit may run, pre-commit hooks included. */
 export const COMMIT_TIMEOUT_MS = 5 * 60_000
+
+/** How long a push may run. */
+export const PUSH_TIMEOUT_MS = 5 * 60_000
 
 /**
  * The lead of every read: no optional locks (so a read never takes the index
@@ -171,6 +175,10 @@ type StatusRow = {
 export type ParsedStatus = {
   branch: string
   head: string | null
+  isDetached: boolean
+  upstream: string | null
+  ahead: number
+  behind: number
   rows: StatusRow[]
 }
 
@@ -180,6 +188,9 @@ export type ParsedStatus = {
 export function parseStatus(stdout: string): ParsedStatus {
   let branch = ''
   let oid: string | null = null
+  let upstream: string | null = null
+  let ahead = 0
+  let behind = 0
   const rows: StatusRow[] = []
 
   for (const record of stdout.split('\0')) {
@@ -190,6 +201,12 @@ export function parseStatus(stdout: string): ParsedStatus {
       oid = value === '(initial)' ? null : value
     } else if (record.startsWith('# branch.head ')) {
       branch = record.slice('# branch.head '.length)
+    } else if (record.startsWith('# branch.upstream ')) {
+      upstream = record.slice('# branch.upstream '.length)
+    } else if (record.startsWith('# branch.ab ')) {
+      const match = /^# branch\.ab \+(\d+) -(\d+)$/.exec(record)
+      ahead = Number(match?.[1] ?? 0)
+      behind = Number(match?.[2] ?? 0)
     } else if (record.startsWith('1 ')) {
       // 1 XY sub mH mI mW hH hI path
       const parts = record.split(' ')
@@ -214,11 +231,12 @@ export function parseStatus(stdout: string): ParsedStatus {
     }
   }
 
-  if (branch === '(detached)') {
+  const isDetached = branch === '(detached)'
+  if (isDetached) {
     branch = oid === null ? 'detached' : `detached at ${oid.slice(0, 7)}`
   }
 
-  return { branch, head: oid, rows }
+  return { branch, head: oid, isDetached, upstream, ahead, behind, rows }
 }
 
 export type LineCount = { added: number | null; removed: number | null; isBinary: boolean }
@@ -354,6 +372,10 @@ export async function readSnapshot(run: Run, root: string): Promise<Outcome<Snap
       root,
       branch: parsed.branch,
       head: parsed.head,
+      isDetached: parsed.isDetached,
+      upstream: parsed.upstream,
+      ahead: parsed.ahead,
+      behind: parsed.behind,
       staged: staged.sort(byPath),
       changes: changes.sort(byPath),
     },
@@ -546,6 +568,72 @@ export async function unstageAll(run: Run, root: string, head: string | null): P
     ['git', 'restore', '--staged', `--source=${source.value}`, '--', WHOLE_REPO],
     { cwd: root },
   )
+}
+
+export type PushTarget = {
+  branch: string
+  head: string | null
+  isDetached: boolean
+  upstream: string | null
+}
+
+/**
+ * The environment of a push: git and ssh fail at once in place of asking for
+ * a password, which a pane cannot answer. `hasOwnSsh` says the person has an
+ * ssh command of their own (`GIT_SSH_COMMAND`), which then stands.
+ */
+async function pushEnv(run: Run, root: string, hasOwnSsh: boolean): Promise<Record<string, string>> {
+  const env: Record<string, string> = { GIT_TERMINAL_PROMPT: '0' }
+  if (hasOwnSsh) return env
+
+  // A `core.sshCommand` in git's config also stands.
+  const configured = await runGit(run, [...READ, 'config', '--get', 'core.sshCommand'], { cwd: root }, [0, 1])
+  if (configured.ok && configured.value.trim() === '') env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes'
+
+  return env
+}
+
+/**
+ * Pushes the current branch: `git push` when it has an upstream, else
+ * `git push --set-upstream <remote> <branch>`, the remote being `origin` or
+ * the only one. Hooks run as usual, and it never forces. Answers where it
+ * pushed to, such as `origin/main`.
+ */
+export async function push(run: Run, root: string, target: PushTarget, hasOwnSsh: boolean): Promise<Outcome<string>> {
+  if (target.isDetached) return { ok: false, error: 'HEAD is on no branch. Check out a branch to push it.' }
+  if (target.head === null) return { ok: false, error: 'This branch has no commits to push yet.' }
+
+  let argv: string[]
+  let destination: string
+
+  if (target.upstream !== null) {
+    argv = ['git', 'push']
+    destination = target.upstream
+  } else {
+    const listed = await runGit(run, [...READ, 'remote'], { cwd: root })
+    if (!listed.ok) return listed
+
+    const remotes = listed.value.split('\n').map(name => name.trim()).filter(name => name !== '')
+    const remote = remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0] : undefined
+
+    if (remote === undefined) {
+      return {
+        ok: false,
+        error:
+          remotes.length === 0
+            ? 'This repository has no remote. Add one with `git remote add origin <url>`, then push.'
+            : `This repository has several remotes and none is named origin (${remotes.join(', ')}). Set an upstream with \`git push -u <remote> ${target.branch}\`.`,
+      }
+    }
+
+    argv = ['git', 'push', '--set-upstream', remote, target.branch]
+    destination = `${remote}/${target.branch}`
+  }
+
+  const env = await pushEnv(run, root, hasOwnSsh)
+  const pushed = await runGit(run, argv, { cwd: root, env, timeoutMs: PUSH_TIMEOUT_MS })
+
+  return pushed.ok ? { ok: true, value: destination } : pushed
 }
 
 export type Commit = { hash: string; short: string; subject: string }

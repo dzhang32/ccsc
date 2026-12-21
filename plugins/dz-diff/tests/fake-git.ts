@@ -119,6 +119,9 @@ export function fakeGit(override?: (argv: readonly string[], stdin?: string) => 
     }
     if (has('log')) return ok(`${state.head}\0${state.head.slice(0, 7)}\0Fix the thing\n`)
     if (has('rev-list')) return ok(`${NEW_HEAD} ${HEAD}\n`)
+    if (has('remote')) return ok('origin\n')
+    if (has('config') && has('--get')) return { exitCode: 1, stdout: '', stderr: '' }
+    if (has('push')) return { exitCode: 0, stdout: '', stderr: 'To example.com:me/repo.git\n   aaaaaaa..bbbbbbb  main -> main\n' }
 
     return { exitCode: 1, stdout: '', stderr: `fake git: no answer for ${argv.join(' ')}` }
   }
