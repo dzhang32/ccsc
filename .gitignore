@@ -3,3 +3,4 @@
 plugins/*/.claude-plugin/types/
 node_modules/
 *.log
+.claude/worktrees/
