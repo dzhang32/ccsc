@@ -3,7 +3,7 @@
  * that real git printed for the same repository state, and records each call.
  */
 
-export type Call = { argv: string[]; stdin?: string }
+export type Call = { argv: string[]; stdin?: string; cwd?: string }
 
 export type Answer = { exitCode: number; stdout: string; stderr: string }
 
@@ -88,16 +88,17 @@ export const DIFFS: Record<string, string> = {
 }
 
 /**
- * Makes a fake git. `override` answers a call first, when it returns an answer.
+ * Makes a fake git. `override` answers a call first, when it returns an answer;
+ * `cwd` is the folder git runs in, absent for the session's own folder.
  */
-export function fakeGit(override?: (argv: readonly string[], stdin?: string) => Answer | undefined) {
+export function fakeGit(override?: (argv: readonly string[], stdin?: string, cwd?: string) => Answer | undefined) {
   const calls: Call[] = []
   const state = { head: HEAD, status: STATUS }
 
-  function answer(argv: readonly string[], stdin?: string): Answer {
-    calls.push(stdin === undefined ? { argv: [...argv] } : { argv: [...argv], stdin })
+  function answer(argv: readonly string[], stdin?: string, cwd?: string): Answer {
+    calls.push({ argv: [...argv], ...(stdin === undefined ? {} : { stdin }), ...(cwd === undefined ? {} : { cwd }) })
 
-    const given = override?.(argv, stdin)
+    const given = override?.(argv, stdin, cwd)
     if (given) return given
 
     const has = (arg: string) => argv.includes(arg)

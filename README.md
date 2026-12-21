@@ -33,6 +33,7 @@ To update, run `claude plugin marketplace update ccsc` and `claude plugin update
 1. Start Claude Code in a git repository.
 2. Type `/sc`. In the terminal, the pane docks beside the transcript in the fullscreen layout.
 3. To type in the message box in the terminal, click it, or press `ctrl+x tab` to move the keyboard to the pane. Press Esc to go back to the prompt.
+4. For a bigger pane, press **Expand**, or type `/sc full`: the pane fills the window, and Esc docks it again. Claude Code keeps a docked pane at most 45% of the terminal's width, even when you drag it.
 
 ### Features
 
@@ -42,6 +43,7 @@ To update, run `claude plugin marketplace update ccsc` and `claude plugin update
 - **Commit** with your own message, or leave the message empty and Claude writes one from the staged diff.
 - **Push** shows the commits to send (`↑2`) and to pull (`↓1`).
 - The pane refreshes by itself after Claude's edits, and after changes from your editor or a terminal.
+- **Repositories** list, when other git repositories sit up to two folders below the session's, such as clones in a gitignored `repos/` folder. Click one to show it: the lists, Commit and Push then act on that repository. Repositories with no changes fold into one row, and **Show** lists them. The list counts each repository's changed files, and reads the counts again every 10 seconds and after Claude's edits.
 
 The pane has no discard or revert buttons, so a stray click can't lose your work.
 

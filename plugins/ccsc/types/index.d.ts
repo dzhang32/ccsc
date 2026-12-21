@@ -53,6 +53,17 @@ export type DiffView =
   | { kind: 'note'; text: string }
   | { kind: 'error'; text: string }
 
+/**
+ * One repository in the Repositories list.
+ */
+export type RepoSummary = {
+  /** The repository's top folder. */
+  root: string
+  branch: string
+  /** How many files have changes, staged or not. */
+  changeCount: number
+}
+
 export type Selection = { path: string; section: Section }
 
 export type Notice = { tone: 'ok' | 'error' | 'info'; text: string }
@@ -72,6 +83,17 @@ export type PaneData = {
   busy: string | null
   /** The session folder's place in the repository, such as `src/`. */
   cwdPrefix: string
+  /**
+   * The session's repository, then the repositories found below it. The
+   * Repositories list shows only when there are two or more.
+   */
+  repos: RepoSummary[]
+  /** The top folder of the session's repository, once read. */
+  sessionRoot: string | null
+  /** The repository picked in the list, or null for the session's. */
+  chosenRoot: string | null
+  /** True when the list also shows the repositories with no changes. */
+  showsClean: boolean
 }
 
 declare module 'claude-code' {

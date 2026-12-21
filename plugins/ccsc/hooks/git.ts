@@ -14,6 +14,7 @@ import type {
   DiffView,
   FileEntry,
   FileStatus,
+  RepoSummary,
   Section,
   Snapshot,
 } from '../types'
@@ -60,6 +61,9 @@ const DIFF_FLAGS = [
 ]
 
 const DIFF = [...READ, '-c', 'diff.suppressBlankEmpty=false']
+
+/** The status read of every refresh: branch, ahead and behind, and each path. */
+const STATUS = [...READ, 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', '--no-renames']
 
 /**
  * Per-file commands read a path as a literal name, so a file named `:x` or
@@ -136,6 +140,91 @@ export async function findRepo(run: Run, cwd?: string): Promise<Outcome<Repo>> {
   const [root = '', prefix = ''] = found.value.split('\n')
 
   return { ok: true, value: { root: root.trim(), prefix: prefix.trim() } }
+}
+
+/** One entry of a folder, as `$.fs.list` lists it. */
+export type FolderEntry = { name: string; kind: 'file' | 'dir' | 'other' }
+
+/** Lists a folder by its absolute path. */
+export type List = (path: string) => Promise<readonly FolderEntry[]>
+
+/**
+ * How many folders below the session's repository ccsc looks for other
+ * repositories, as VS Code's `git.repositoryScanMaxDepth`: 2 finds
+ * `repos/<name>/`.
+ */
+export const REPO_SCAN_DEPTH = 2
+
+/** Folders the search never lists. */
+const SKIPPED_FOLDERS = new Set(['.git', 'node_modules'])
+
+/** The most folders one search lists, so a huge tree stays cheap. */
+export const MAX_LISTED_FOLDERS = 500
+
+/** The most repositories the search finds below the session's one. */
+export const MAX_NESTED_REPOS = 50
+
+/** A folder below `root`: `root` itself for an empty `rel`. */
+export function joinPath(root: string, rel: string): string {
+  return rel === '' ? root : `${root.replace(/[\\/]+$/, '')}/${rel}`
+}
+
+/**
+ * The repositories below `root`, up to `depth` folders down, as paths from
+ * `root` such as `repos/app`, sorted. A folder holds a repository when it has
+ * a `.git` folder, or a `.git` file (a worktree or a submodule). The search
+ * does not look inside a repository it found, follows no link, and skips
+ * `.git` and `node_modules`. A folder it cannot list counts as empty, so
+ * ignored folders such as `repos/` are searched too.
+ */
+export async function findNestedRepos(list: List, root: string, depth = REPO_SCAN_DEPTH): Promise<string[]> {
+  const found: string[] = []
+  let level = ['']
+  let listed = 0
+
+  for (let at = 0; at <= depth && level.length > 0; at += 1) {
+    const batch = level.slice(0, Math.max(0, MAX_LISTED_FOLDERS - listed))
+    listed += batch.length
+
+    const listings = await mapLimited(batch, 8, rel =>
+      list(joinPath(root, rel)).catch((): readonly FolderEntry[] => []),
+    )
+    const next: string[] = []
+
+    batch.forEach((rel, index) => {
+      const entries = listings[index] ?? []
+
+      if (at > 0 && entries.some(entry => entry.name === '.git' && entry.kind !== 'other')) {
+        found.push(rel)
+        return
+      }
+
+      if (at === depth) return
+
+      for (const entry of entries) {
+        if (entry.kind === 'dir' && !SKIPPED_FOLDERS.has(entry.name)) {
+          next.push(rel === '' ? entry.name : `${rel}/${entry.name}`)
+        }
+      }
+    })
+
+    level = next
+  }
+
+  return found.sort().slice(0, MAX_NESTED_REPOS)
+}
+
+/**
+ * One repository's line in the Repositories list: its branch and how many
+ * files have changes, staged or not, from one `git status`.
+ */
+export async function readSummary(run: Run, root: string): Promise<Outcome<RepoSummary>> {
+  const status = await runGit(run, STATUS, { cwd: root })
+  if (!status.ok) return status
+
+  const parsed = parseStatus(status.value)
+
+  return { ok: true, value: { root, branch: parsed.branch, changeCount: parsed.rows.length } }
 }
 
 /**
@@ -318,11 +407,7 @@ export async function readSnapshot(run: Run, root: string): Promise<Outcome<Snap
   const init = { cwd: root }
 
   const [status, stagedNum, changesNum] = await Promise.all([
-    runGit(
-      run,
-      [...READ, 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', '--no-renames'],
-      init,
-    ),
+    runGit(run, STATUS, init),
     runGit(run, [...DIFF, 'diff', '--cached', '--numstat', '-z', ...DIFF_FLAGS], init),
     runGit(run, [...DIFF, 'diff', '--numstat', '-z', ...DIFF_FLAGS], init),
   ])
@@ -700,11 +785,18 @@ function promptLineOf(entry: FileEntry): string {
   return `${entry.status}  ${entry.path}${counts}`
 }
 
+/** A path as one shell word. */
+export function shellWord(text: string): string {
+  return /^[\w@%+=:,./-]+$/.test(text) ? text : `'${text.replace(/'/g, `'\\''`)}'`
+}
+
 /**
  * The prompt that asks Claude to write the message and commit only what is
- * staged.
+ * staged. `repoRoot` names a repository other than the session's, which
+ * Claude's shell is not in: the prompt then says `git -C <repoRoot> commit`.
  */
-export function commitPrompt(staged: readonly FileEntry[], diff: string): string {
+export function commitPrompt(staged: readonly FileEntry[], diff: string, repoRoot?: string): string {
+  const git = repoRoot === undefined ? 'git' : `git -C ${shellWord(repoRoot)}`
   const isTooLong = diff.length > MAX_PROMPT_DIFF_CHARS
   const longestTicks = Math.max(0, ...(diff.match(/`+/g) ?? []).map(run => run.length))
   const fence = '`'.repeat(Math.max(3, longestTicks + 1))
@@ -712,14 +804,15 @@ export function commitPrompt(staged: readonly FileEntry[], diff: string): string
   const diffPart = isTooLong
     ? [
         `The staged diff is ${diff.length} characters long, too long to include here.`,
-        'Run `git diff --cached` to read it.',
+        `Run \`${git} diff --cached\` to read it.`,
       ].join(' ')
-    : [`Staged diff (\`git diff --cached\`):`, '', `${fence}diff`, diff.replace(/\n$/, ''), fence].join('\n')
+    : [`Staged diff (\`${git} diff --cached\`):`, '', `${fence}diff`, diff.replace(/\n$/, ''), fence].join('\n')
 
   return [
     'Write a concise commit message for the staged changes below. Then commit only the staged changes.',
+    ...(repoRoot === undefined ? [] : ['', `The changes are in the repository at \`${repoRoot}\`, not the one your shell is in.`]),
     '',
-    '- Run `git commit` with your message. Do not add `-a`, `--all`, `--amend`, `--no-verify`, or file paths.',
+    `- Run \`${git} commit\` with your message. Do not add \`-a\`, \`--all\`, \`--amend\`, \`--no-verify\`, or file paths.`,
     '- Do not stage, unstage, or edit any file.',
     '- Do not push.',
     '- If the commit fails, stop and tell me the error. Do not try to fix it.',
@@ -732,23 +825,26 @@ export function commitPrompt(staged: readonly FileEntry[], diff: string): string
 }
 
 /**
- * A cheap fingerprint of the repository's state, for polling: the repository
- * and the session folder's place in it, `git status`, and the unstaged line
- * counts (which change when a file that is already modified changes again).
+ * A cheap fingerprint of the repository's state, for polling: the session's
+ * repository and the session folder's place in it, then for the repository
+ * the pane shows (`shownRoot`, else the session's) its `git status` and its
+ * unstaged line counts (which change when a modified file changes again).
  */
-export async function readFingerprint(run: Run): Promise<string> {
+export async function readFingerprint(run: Run, shownRoot?: string | null): Promise<string> {
   const repo = await findRepo(run)
   if (!repo.ok) return `error:${repo.error}`
 
-  const init = { cwd: repo.value.root }
+  const root = shownRoot ?? repo.value.root
+  const init = { cwd: root }
   const [status, numstat] = await Promise.all([
-    runGit(run, [...READ, 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', '--no-renames'], init),
+    runGit(run, STATUS, init),
     runGit(run, [...DIFF, 'diff', '--numstat', '-z', ...DIFF_FLAGS], init),
   ])
 
   return [
     repo.value.root,
     repo.value.prefix,
+    root,
     status.ok ? status.value : `error:${status.error}`,
     numstat.ok ? numstat.value : `error:${numstat.error}`,
   ].join('\u0001')
