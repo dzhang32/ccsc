@@ -126,6 +126,8 @@ npm run validate   # claude plugin validate, for the plugin and the marketplace
 npm test           # the real-git tests, then the pane tests
 ```
 
+To type-check, run `npm run typecheck`. It needs the API types that Claude Code writes to `plugins/ccsc/.claude-plugin/types/` when it first loads the plugin, so start `claude --plugin-dir plugins/ccsc` once before.
+
 The plugin has no `version` field, so an install tracks the latest commit on `main`.
 
 ## License

@@ -11,6 +11,7 @@
     "test": "npm run test:git && npm run test:pane",
     "test:git": "node --test 'tests/*.test.ts'",
     "test:pane": "claude plugin test plugins/ccsc",
-    "validate": "claude plugin validate plugins/ccsc && claude plugin validate ."
+    "validate": "claude plugin validate plugins/ccsc && claude plugin validate .",
+    "typecheck": "npx -y -p typescript@5 tsc -p plugins/ccsc"
   }
 }
