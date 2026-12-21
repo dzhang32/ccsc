@@ -754,11 +754,27 @@ export async function readFingerprint(run: Run): Promise<string> {
   ].join('\u0001')
 }
 
-/**
- * A `file://` URL for a file in the repository, for a link that opens it.
- */
-export function fileUrlOf(root: string, path: string): string {
-  const absolute = `${root.replace(/\/+$/, '')}/${path}`
+/** The app the ↗ opens a file in, before the file type's default app. */
+export const EDITOR_APP = 'Visual Studio Code'
 
-  return `file://${encodeURI(absolute).replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/#/g, '%23').replace(/\?/g, '%3F')}`
+/**
+ * Opens a file in the repository in VS Code, with macOS `open -a`. Where VS
+ * Code is missing it opens the file in its default app. A plain click runs
+ * this, so it needs no cmd-click as a `file://` link does.
+ */
+export async function openFile(run: Run, root: string, path: string): Promise<Outcome<null>> {
+  const absolute = `${root.replace(/\/+$/, '')}/${path}`
+  let argv: string[] = []
+  let ran: RunResult = { exitCode: 1, stdout: '', stderr: '' }
+  try {
+    for (const tried of [['open', '-a', EDITOR_APP, absolute], ['open', absolute]]) {
+      argv = tried
+      ran = await run(argv)
+      if (ran.exitCode === 0) return { ok: true, value: null }
+    }
+  } catch (error) {
+    return { ok: false, error: String(error instanceof Error ? error.message : error) }
+  }
+
+  return { ok: false, error: errorOf(argv, ran) }
 }

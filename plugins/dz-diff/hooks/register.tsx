@@ -5,11 +5,11 @@ import type { DiffView, FileEntry, PaneData, Section, Selection, Snapshot } from
 import {
   commit,
   commitPrompt,
-  fileUrlOf,
   findRepo,
   mapLimited,
   MAX_DIFF_CHARS,
   newCommitSince,
+  openFile,
   pathFrom,
   push,
   readFileDiff,
@@ -463,7 +463,7 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Input, Code, Markdown } = $.ui.resolve(e)
+    const { Box, Text, Button, Input, Code } = $.ui.resolve(e)
     const data = await read($, pane)
     const typed = await read($, message)
     const io = host
@@ -571,9 +571,14 @@ export const register: Register = on => {
       const shown = pathFrom(data.cwdPrefix, entry.path)
       // The status and name are one plain button, so a click shows the diff
       // at once (a click on a link waits to rule out a double-click). The ↗
-      // link after it opens the file. A deleted file has nothing to open.
+      // button after it opens the file with a plain click or Enter, which a
+      // `file://` link only does with cmd. A deleted file has nothing to open.
       const isGone = entry.status === 'D' || !snapshot
-      const url = snapshot ? fileUrlOf(snapshot.root, entry.path) : ''
+      const openIt = async () => {
+        if (!snapshot) return
+        const opened = await openFile(io.run, snapshot.root, entry.path)
+        if (!opened.ok) await io.setPane(now => ({ ...now, notice: { tone: 'error', text: opened.error } }))
+      }
 
       return (
         <Box flexDirection="row" gap={1}>
@@ -586,7 +591,7 @@ export const register: Register = on => {
               {shown}
             </Text>
           </Button>
-          {isGone ? null : <Markdown key={`file:${section}:${entry.path}`} text={`[↗](${url})`} />}
+          {isGone ? null : <Button key={`file:${section}:${entry.path}`} plain label="↗" onPress={openIt} />}
           {/* Fills the gap, so the ↗ sits by the name and the counts sit right. */}
           <Box flexGrow={1} />
           <Text dimColor>{countsOf(entry)}</Text>

@@ -87,9 +87,9 @@ test('/dz-diff opens the pane and lists both sections with status and counts', a
     expect(await ui.find({ type: 'Text', text: '+0 −2' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'binary' })).toBeDefined()
 
-    // A ↗ link after each name opens the file; a deleted file has none.
-    expect((await ui.find({ key: 'file:changes:notes.txt' }))?.text).toBe('[↗](file:///repo/notes.txt)')
-    expect((await ui.find({ key: 'file:staged:src/app.ts' }))?.text).toBe('[↗](file:///repo/src/app.ts)')
+    // A ↗ button after each name opens the file; a deleted file has none.
+    expect((await ui.find({ key: 'file:changes:notes.txt' }))?.text).toBe('↗')
+    expect((await ui.find({ key: 'file:staged:src/app.ts' }))?.text).toBe('↗')
     expect(await ui.find({ key: 'file:changes:old.txt' })).toBeUndefined()
 
     // The stage buttons are bracketed buttons (`[ + ]` on the terminal).
@@ -332,7 +332,7 @@ test('Refresh follows the session into another repository', async ($, on) => {
   await ui.press({ key: 'refresh' })
 
   expect(await ui.find({ key: 'open:staged:src/app.ts' })).toBeUndefined()
-  expect((await ui.find({ key: 'file:changes:other.txt' }))?.text).toBe('[↗](file:///repo-worktree/other.txt)')
+  expect((await ui.find({ key: 'file:changes:other.txt' }))?.text).toBe('↗')
   expect(await ui.find({ type: 'Text', text: /feature/ })).toBeDefined()
   // The old file's diff is gone with the old repository.
   expect(await ui.find({ type: 'Code' })).toBeUndefined()
@@ -361,7 +361,7 @@ test('file names show relative to the session folder', async ($, on) => {
 
   expect((await ui.find({ key: 'open:staged:src/app.ts' }))?.text).toBe('M app.ts')
   expect((await ui.find({ key: 'open:changes:notes.txt' }))?.text).toBe('U ../notes.txt')
-  expect((await ui.find({ key: 'file:changes:notes.txt' }))?.text).toBe('[↗](file:///repo/notes.txt)')
+  expect((await ui.find({ key: 'file:changes:notes.txt' }))?.text).toBe('↗')
   await ui.unmount()
 })
 
@@ -447,5 +447,43 @@ test('a rejected push shows git\'s error output', async ($, on) => {
   await ui.press({ key: 'push' })
 
   expect((await ui.find({ text: /failed to push some refs/ }))).toBeDefined()
+  await ui.unmount()
+})
+
+test('a press on ↗ opens the file in VS Code, else its default app, and a failure shows a notice', async ($, on) => {
+  const broken = { editor: false, open: false }
+  const { git } = await setup($, on, argv => {
+    if (argv[0] !== 'open') return undefined
+    const isEditor = argv[1] === '-a'
+    if ((isEditor && broken.editor) || (!isEditor && broken.open)) {
+      return { exitCode: 1, stdout: '', stderr: isEditor ? 'Unable to find application.' : 'The file does not exist.' }
+    }
+    return { exitCode: 0, stdout: '', stderr: '' }
+  })
+  const opens = () => git.calls.filter(call => call.argv[0] === 'open').map(call => call.argv)
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'file:staged:src/app.ts' })
+    expect(opens().at(-1)).toEqual(['open', '-a', 'Visual Studio Code', '/repo/src/app.ts'])
+    await ui.unmount()
+  }
+
+  // No VS Code: the file opens in its default app.
+  broken.editor = true
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'file:changes:notes.txt' })
+  expect(opens().slice(-2)).toEqual([
+    ['open', '-a', 'Visual Studio Code', '/repo/notes.txt'],
+    ['open', '/repo/notes.txt'],
+  ])
+  expect(await ui.find({ type: 'Text', text: /Unable to find|does not exist/ })).toBeUndefined()
+  await ui.unmount()
+
+  // Both fail: the last error shows.
+  broken.open = true
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'file:changes:notes.txt' })
+  expect(await ui.find({ type: 'Text', text: /The file does not exist/ })).toBeDefined()
   await ui.unmount()
 })

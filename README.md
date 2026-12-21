@@ -97,7 +97,7 @@ To get later commits, run `claude plugin marketplace update dz-claude-mods` and 
 
 - In the terminal, the pane docks beside the transcript only in the fullscreen layout. Otherwise it opens above the prompt.
 - In the terminal, a plain click on a file name shows its diff only in the fullscreen layout, because only that layout sends clicks to the pane. Outside it, Tab to a row and press Enter.
-- Names show relative to the session's folder. The `↗` after each name is a `file://` link, which opens the way your terminal or the desktop app opens such a link. A deleted file has no `↗`.
+- Names show relative to the session's folder. The `↗` after each name is a button: a click, or Enter, opens the file in VS Code with macOS `open -a`, or in its default app if VS Code is missing. A deleted file has no `↗`.
 
 ## Develop
 
