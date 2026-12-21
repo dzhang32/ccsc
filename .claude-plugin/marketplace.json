@@ -8,7 +8,7 @@
     {
       "name": "dz-diff",
       "source": "./plugins/dz-diff",
-      "description": "A source control pane beside the transcript, like VS Code's: stage, unstage, read diffs, and commit."
+      "description": "A source control pane beside the transcript, like VS Code's: stage, unstage, read diffs, commit, and push."
     }
   ]
 }

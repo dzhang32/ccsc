@@ -422,7 +422,7 @@ export const register: Register = on => {
     })
     await $.command.register({
       name: 'dz-diff',
-      description: 'Open a source control pane: stage files, see diffs, and commit',
+      description: 'Open a source control pane: stage files, see diffs, commit, and push',
     })
 
     return next(e)
