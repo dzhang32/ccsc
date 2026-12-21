@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { On, SessionInfo } from 'claude-code'
+import type { FsEntry, On, SessionInfo } from 'claude-code'
 
 import { fakeGit, ROOT, STATUS, subcommandOf } from './fake-git.ts'
 import type { Answer } from './fake-git.ts'
@@ -24,25 +24,42 @@ const SURFACES = ['terminal', 'desktop'] as const
 /** The only git subcommands ccsc may run. */
 const ALLOWED = ['rev-parse', 'status', 'diff', 'add', 'restore', 'hash-object', 'commit', 'log', 'rev-list']
 
+/** Folders by path, for `$.fs.list`: a folder not named lists as empty. */
+type Tree = Record<string, FsEntry[]>
+
+const dir = (name: string): FsEntry => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })
+const file = (name: string): FsEntry => ({ name, kind: 'file', size: 1, mtimeMs: 0, isLink: false })
+
 /**
  * Starts a session with a fake git beneath, and runs /sc.
  */
 async function setup(
   $: Engine,
   on: On,
-  override?: (argv: readonly string[], stdin?: string) => Answer | undefined,
+  override?: (argv: readonly string[], stdin?: string, cwd?: string) => Answer | undefined,
+  tree: Tree = {},
 ) {
   const git = fakeGit(override)
+  const listed: string[] = []
+  const opens: { placement?: string }[] = []
   const prompts: string[] = []
   const envs: Record<string, string>[] = []
   const clock = mock.clock(on)
 
   on('command.register', () => ({ value: { command: 'sc' } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.open', (_, e) => {
+    opens.push({ ...(e.placement === undefined ? {} : { placement: e.placement }) })
+    return { value: { isPlaced: true } }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('process.run', (_, e) => {
     if (e.init?.env) envs.push(e.init.env)
-    return { value: { ...git.answer(e.argv, e.init?.stdin), isStdoutTruncated: false, isStderrTruncated: false } }
+    const cwd = e.init?.cwd === ROOT ? undefined : e.init?.cwd
+    return { value: { ...git.answer(e.argv, e.init?.stdin, cwd), isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('fs.list', (_, e) => {
+    listed.push(e.path)
+    return { value: tree[e.path] ?? [] }
   })
   on('env.get', () => ({ value: undefined }))
   on('session.info', () => ({ value: { platform: 'macos' } as SessionInfo }))
@@ -64,7 +81,7 @@ async function setup(
 
   const pushes = () => git.calls.filter(call => subcommandOf(call) === 'push')
 
-  return { git, prompts, envs, clock, opened, statusReads, commits, pushes }
+  return { git, prompts, envs, clock, opened, statusReads, commits, pushes, listed, opens }
 }
 
 test('/sc opens the pane and lists both sections with status and counts', async ($, on) => {
@@ -103,6 +120,9 @@ test('/sc opens the pane and lists both sections with status and counts', async 
     expect(await ui.find({ key: 'stage-all' })).toBeDefined()
     expect(await ui.find({ key: 'unstage-all' })).toBeDefined()
     expect(await ui.find({ type: 'Button', text: /discard|revert/i })).toBeUndefined()
+
+    // One repository: no Repositories list.
+    expect(await ui.find({ type: 'Text', text: 'Repositories' })).toBeUndefined()
 
     await ui.unmount()
   }
@@ -487,4 +507,149 @@ test('a press on ↗ opens the file in VS Code, else its default app, and a fail
   await ui.press({ key: 'file:changes:notes.txt' })
   expect(await ui.find({ type: 'Text', text: /The file does not exist/ })).toBeDefined()
   await ui.unmount()
+})
+
+/**
+ * The session's repository with two below it, in a `repos/` folder:
+ * `repos/app` (a `.git` folder) with `main.ts` staged and changed again, and
+ * `repos/lib` (a `.git` file, as a worktree has) with no changes.
+ */
+const NESTED: Tree = {
+  [ROOT]: [dir('.git'), dir('node_modules'), dir('repos'), dir('src'), file('README.md')],
+  [`${ROOT}/repos`]: [dir('app'), dir('lib')],
+  [`${ROOT}/repos/app`]: [dir('.git'), dir('src'), file('main.ts')],
+  [`${ROOT}/repos/lib`]: [file('.git')],
+  [`${ROOT}/src`]: [dir('deep')],
+}
+
+const APP = `${ROOT}/repos/app`
+const LIB = `${ROOT}/repos/lib`
+
+const APP_STATUS = [
+  `# branch.oid ${'c'.repeat(40)}`,
+  '# branch.head feature',
+  '1 MM N... 100644 100644 100644 1111111 2222222 main.ts',
+  '',
+].join('\0')
+
+const CLEAN_LIB = [`# branch.oid ${'d'.repeat(40)}`, '# branch.head main', ''].join('\0')
+
+/** Answers git for the two nested repositories; `where.lib` is lib's status. */
+function nestedGit(where: { lib: string }) {
+  return (argv: readonly string[], _stdin?: string, cwd?: string): Answer | undefined => {
+    const ok = (stdout: string): Answer => ({ exitCode: 0, stdout, stderr: '' })
+    const has = (arg: string) => argv.includes(arg)
+
+    if (cwd === APP) {
+      if (has('status')) return ok(APP_STATUS)
+      if (has('--numstat') && !has('--no-index')) return ok(has('--cached') ? '1\t1\tmain.ts\0' : '1\t0\tmain.ts\0')
+      if (has('diff') && has('--cached') && !has('--')) return ok('diff --git a/main.ts b/main.ts\n@@ -1 +1 @@\n-old\n+new\n')
+      if (has('diff')) return ok('diff --git a/main.ts b/main.ts\n@@ -1 +1 @@\n-old\n+new\n')
+    }
+
+    if (cwd === LIB) {
+      if (has('status')) return ok(where.lib)
+      if (has('--numstat') && !has('--no-index')) return ok('')
+    }
+
+    return undefined
+  }
+}
+
+test('the Repositories list shows the repositories below the session\'s, with the clean ones folded', async ($, on) => {
+  const { listed } = await setup($, on, nestedGit({ lib: CLEAN_LIB }), NESTED)
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+
+    expect(await ui.find({ type: 'Text', text: 'Repositories' })).toBeDefined()
+    expect((await ui.find({ key: `repo:${ROOT}` }))?.text).toBe('repo')
+    expect((await ui.find({ key: `repo:${APP}` }))?.text).toBe('repos/app')
+    expect(await ui.find({ key: `repo:${LIB}` })).toBeUndefined()
+    // The rows name no branch: the header shows the shown repository's.
+    expect(await ui.find({ type: 'Text', text: 'feature' })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: '1 more with no changes' })).toBeDefined()
+
+    // Show lists the clean repository; Hide folds it again.
+    await ui.press({ key: 'repos-clean' })
+    expect((await ui.find({ key: `repo:${LIB}` }))?.text).toBe('repos/lib')
+    expect((await ui.find({ key: 'repos-clean' }))?.text).toBe('Hide')
+    await ui.press({ key: 'repos-clean' })
+    expect(await ui.find({ key: `repo:${LIB}` })).toBeUndefined()
+
+    await ui.unmount()
+  }
+
+  // Two folders down, never into .git, node_modules or a repository found.
+  expect(listed).toContain(`${ROOT}/src/deep`)
+  expect(listed.some(path => /node_modules|\.git|repos\/app\/|src\/deep\//.test(path))).toBe(false)
+})
+
+test('a press on a repository shows its files, and stages and commits there', async ($, on) => {
+  const { git, prompts, commits } = await setup($, on, nestedGit({ lib: CLEAN_LIB }), NESTED)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await ui.press({ key: `repo:${APP}` })
+  expect((await ui.find({ key: 'open:changes:main.ts' }))?.text).toBe('M main.ts')
+  expect(await ui.find({ key: 'open:staged:src/app.ts' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /feature/ })).toBeDefined()
+
+  await ui.press({ key: 'open:staged:main.ts' })
+  expect((await ui.find({ type: 'Code' }))?.text).toBe('@@ -1 +1 @@\n-old\n+new')
+
+  await ui.press({ key: 'stage:main.ts' })
+  const staged = git.calls.find(call => call.argv.join(' ') === 'git --literal-pathspecs add -A -- main.ts')
+  expect(staged?.cwd).toBe(APP)
+
+  // Claude's shell is in the session's folder, so the prompt names the repository.
+  await ui.press({ key: 'commit' })
+  expect(commits()).toEqual([])
+  expect(prompts[0]).toContain(`Run \`git -C ${APP} commit\` with your message.`)
+  expect(prompts[0]).toContain(`The changes are in the repository at \`${APP}\``)
+
+  // Back to the session's repository.
+  await ui.press({ key: `repo:${ROOT}` })
+  expect(await ui.find({ key: 'open:staged:src/app.ts' })).toBeDefined()
+  expect(await ui.find({ key: 'open:changes:main.ts' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the other repositories\' counts refresh every ten seconds', async ($, on) => {
+  const where = { lib: CLEAN_LIB }
+  const { clock } = await setup($, on, nestedGit(where), NESTED)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: `repo:${LIB}` })).toBeUndefined()
+
+  // A file changes in lib, outside the repository the pane shows.
+  where.lib = CLEAN_LIB + '? todo.md\0'
+  await clock.advance(10_000)
+
+  expect((await ui.find({ key: `repo:${LIB}` }))?.text).toBe('repos/lib')
+  expect(await ui.find({ type: 'Text', text: /more with no changes/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Expand and /sc full open the pane in the whole window', async ($, on) => {
+  const { opens } = await setup($, on)
+  expect(opens).toEqual([{}])
+
+  // Docked: an Expand button asks for the full window.
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'expand' })
+  expect(opens.at(-1)).toEqual({ placement: 'full' })
+  await ui.unmount()
+
+  // Full: no Expand, and a hint for the way back.
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, placement: 'full' } })
+  expect(await ui.find({ key: 'expand' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Esc to dock' })).toBeDefined()
+  await ui.unmount()
+
+  await $.command.run({
+    command: 'sc',
+    args: 'full',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: true, columns: 200 },
+  })
+  expect(opens.at(-1)).toEqual({ placement: 'full' })
 })

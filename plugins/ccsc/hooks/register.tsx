@@ -1,11 +1,13 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { DiffView, FileEntry, PaneData, Section, Selection, Snapshot } from '../types'
+import type { DiffView, FileEntry, PaneData, RepoSummary, Section, Selection, Snapshot } from '../types'
 import {
   commit,
   commitPrompt,
+  findNestedRepos,
   findRepo,
+  joinPath,
   mapLimited,
   MAX_DIFF_CHARS,
   newCommitSince,
@@ -16,12 +18,13 @@ import {
   readFingerprint,
   readSnapshot,
   readStagedDiff,
+  readSummary,
   stage,
   stageAll,
   unstage,
   unstageAll,
 } from './git.ts'
-import type { Outcome, Platform, Repo, Run } from './git.ts'
+import type { List, Outcome, Platform, Repo, Run } from './git.ts'
 
 const PANE = 'ccsc'
 const TITLE = 'Source Control'
@@ -34,6 +37,9 @@ const REFRESH_DELAY_MS = 300
 
 /** How often an open pane checks the repository for changes made anywhere. */
 const POLL_MS = 2000
+
+/** How often an open pane reads the other repositories' change counts. */
+const REPOS_POLL_MS = 10_000
 
 /** The most files whose diffs are read ahead after a refresh. */
 const MAX_PREFETCH_FILES = 300
@@ -50,10 +56,14 @@ const INITIAL: PaneData = {
   notice: null,
   busy: null,
   cwdPrefix: '',
+  repos: [],
+  sessionRoot: null,
+  chosenRoot: null,
+  showsClean: false,
 }
 
 // Change the tag when PaneData's fields change: a reload keeps old values.
-const pane = atom({ plugin: 'ccsc', key: 'pane' } as const, INITIAL, { shape: 'pane-3' })
+const pane = atom({ plugin: 'ccsc', key: 'pane' } as const, INITIAL, { shape: 'pane-4' })
 const message = atom({ plugin: 'ccsc', key: 'message' } as const, '')
 
 /**
@@ -62,6 +72,8 @@ const message = atom({ plugin: 'ccsc', key: 'message' } as const, '')
  */
 type Host = {
   run: Run
+  /** Lists a folder, for the search for nested repositories. */
+  list: List
   getPane: () => Promise<PaneData>
   setPane: (fn: (data: PaneData) => PaneData) => Promise<unknown>
   setMessage: (text: string) => Promise<unknown>
@@ -90,6 +102,9 @@ export const register: Register = on => {
   let generation = 0
   let lastFingerprint: string | null = null
   let isPolling = false
+  let readingRepos: Promise<void> | null = null
+  let isReposAgainDue = false
+  let isSearchDue = false
 
   const cacheKey = (root: string, section: Section, path: string) => `${root}\0${section}\0${path}`
 
@@ -164,50 +179,89 @@ export const register: Register = on => {
     if (gen === generation) diffCache = fresh
   }
 
+  /** The repository a pane shows: the one picked in the list, else the session's. */
+  function chosenOf(data: PaneData, sessionRoot: string): string | null {
+    const chosen = data.chosenRoot
+    const isKept = data.sessionRoot === sessionRoot && chosen !== null && data.repos.some(one => one.root === chosen)
+
+    return isKept ? chosen : null
+  }
+
+  /** A repository's line in the list, from a snapshot already read. */
+  function summaryOf(snapshot: Snapshot): RepoSummary {
+    const paths = new Set([...snapshot.staged, ...snapshot.changes].map(entry => entry.path))
+
+    return { root: snapshot.root, branch: snapshot.branch, changeCount: paths.size }
+  }
+
   async function readOnce(io: Host): Promise<void> {
     const repo = await repoOf(io)
-    const found: Outcome<string> = repo.ok ? { ok: true, value: repo.value.root } : repo
 
-    if (!found.ok) {
+    if (!repo.ok) {
       await io.setPane(data => ({
         ...data,
         isLoading: false,
         snapshot: null,
-        loadError: found.error,
+        loadError: repo.error,
+        repos: [],
+        sessionRoot: null,
+        chosenRoot: null,
       }))
       return
     }
 
+    const sessionRoot = repo.value.root
     const before = await io.getPane()
+    const isSameSession = before.sessionRoot === sessionRoot
+    const chosen = chosenOf(before, sessionRoot)
+    const root = chosen ?? sessionRoot
+
     if (before.snapshot === null) await io.setPane(data => ({ ...data, isLoading: true }))
 
     const run = io.run
-    const snapshot = await readSnapshot(run, found.value)
+    const snapshot = await readSnapshot(run, root)
 
     if (!snapshot.ok) {
+      if (chosen !== null) {
+        // The picked repository is gone or broken: show the session's again.
+        await io.setPane(data => ({ ...data, chosenRoot: null, notice: { tone: 'error', text: snapshot.error } }))
+        return readOnce(io)
+      }
+
       await io.setPane(data => ({ ...data, isLoading: false, loadError: snapshot.error }))
       return
     }
 
     // In another repository, the old HEAD, selection and notice mean nothing.
-    const isSameRepo = before.snapshot?.root === found.value
+    const isSameRepo = before.snapshot?.root === root
     const oldHead = isSameRepo ? before.snapshot?.head : undefined
     const made =
       oldHead === undefined
         ? null
-        : await newCommitSince(run, found.value, oldHead, snapshot.value.head)
+        : await newCommitSince(run, root, oldHead, snapshot.value.head)
+
+    // A new session repository, or none searched yet: search below it.
+    const isSearchNeeded = !isSameSession || before.repos.length === 0
+    const shown = summaryOf(snapshot.value)
 
     let selected: Selection | null = null
 
     await io.setPane(data => {
       const kept: PaneData = isSameRepo ? data : { ...data, selected: null, diff: null, notice: null }
+      const repos = isSameSession && data.repos.length > 0
+        ? data.repos.map(one => (one.root === root ? shown : one))
+        : [shown]
       const next: PaneData = {
         ...kept,
-        cwdPrefix: repo.ok ? repo.value.prefix : '',
+        cwdPrefix: chosen === null ? repo.value.prefix : '',
         snapshot: snapshot.value,
         loadError: null,
         isLoading: false,
         notice: made ? { tone: 'ok', text: `Committed ${made.short}: ${made.subject}` } : kept.notice,
+        repos,
+        sessionRoot,
+        chosenRoot: chosen,
+        showsClean: isSameSession ? kept.showsClean : false,
       }
       selected = keptSelection(next)
 
@@ -217,7 +271,90 @@ export const register: Register = on => {
     generation += 1
     void prefetch(io, snapshot.value, generation)
 
+    if (isSearchNeeded) void refreshRepos(io, true)
     if (selected) await loadDiff(io, selected)
+  }
+
+  /**
+   * Reads the Repositories list: with `isSearch`, it first searches below
+   * the session's repository again. Without, it reads the change counts of
+   * the repositories already found, and nothing when there is only one.
+   */
+  async function readRepos(io: Host, isSearch: boolean): Promise<void> {
+    const data = await io.getPane()
+    const sessionRoot = data.sessionRoot
+    if (sessionRoot === null) return
+    if (!isSearch && data.repos.length <= 1) return
+
+    const roots = isSearch
+      ? [sessionRoot, ...(await findNestedRepos(io.list, sessionRoot)).map(rel => joinPath(sessionRoot, rel))]
+      : data.repos.map(one => one.root)
+
+    // Only the session's repository: no list, so no extra git call.
+    if (roots.length === 1) {
+      // Never an empty list, which would start the search again.
+      await io.setPane(now => {
+        if (now.sessionRoot !== sessionRoot) return now
+
+        const own = now.repos.find(one => one.root === sessionRoot) ?? { root: sessionRoot, branch: '', changeCount: 0 }
+        return { ...now, repos: [own], chosenRoot: null }
+      })
+      return
+    }
+
+    const read = await mapLimited(roots, 4, root => readSummary(io.run, root))
+    const repos = roots.flatMap((root, index): RepoSummary[] => {
+      const summary = read[index]
+      if (summary?.ok) return [summary.value]
+
+      // A repository that cannot be read leaves the list, but the session's stays.
+      return root === sessionRoot ? [{ root, branch: '', changeCount: 0 }] : []
+    })
+
+    await io.setPane(now => {
+      if (now.sessionRoot !== sessionRoot) return now
+
+      const chosen = now.chosenRoot
+      return { ...now, repos, chosenRoot: chosen !== null && repos.some(one => one.root === chosen) ? chosen : null }
+    })
+  }
+
+  /**
+   * Reads the Repositories list again. A call while a read runs makes one more
+   * read after it, which searches again if any call asked to.
+   */
+  function refreshRepos(io: Host, isSearch: boolean): Promise<void> {
+    isSearchDue = isSearchDue || isSearch
+
+    if (readingRepos) {
+      isReposAgainDue = true
+      return readingRepos
+    }
+
+    readingRepos = (async () => {
+      do {
+        isReposAgainDue = false
+        const search = isSearchDue
+        isSearchDue = false
+        await readRepos(io, search).catch(() => undefined)
+      } while (isReposAgainDue)
+    })().finally(() => {
+      readingRepos = null
+    })
+
+    return readingRepos
+  }
+
+  /** Shows another repository from the list. */
+  async function chooseRepo(io: Host, root: string): Promise<void> {
+    await io.setPane(data => ({
+      ...data,
+      chosenRoot: root === data.sessionRoot ? null : root,
+      selected: null,
+      diff: null,
+      notice: null,
+    }))
+    await refresh(io)
   }
 
   /**
@@ -229,7 +366,7 @@ export const register: Register = on => {
 
     isPolling = true
     try {
-      const fingerprint = await readFingerprint(io.run)
+      const fingerprint = await readFingerprint(io.run, (await io.getPane()).chosenRoot)
       if (fingerprint !== lastFingerprint) {
         lastFingerprint = fingerprint
         await refresh(io)
@@ -274,7 +411,7 @@ export const register: Register = on => {
     isRefreshDue = true
     io.after(REFRESH_DELAY_MS, () => {
       isRefreshDue = false
-      void refresh(io)
+      void refresh(io).then(() => refreshRepos(io, false))
     })
   }
 
@@ -371,7 +508,8 @@ export const register: Register = on => {
       return
     }
 
-    const sent = await submit(commitPrompt(snapshot.staged, diff.value))
+    const isOtherRepo = data.sessionRoot !== null && snapshot.root !== data.sessionRoot
+    const sent = await submit(commitPrompt(snapshot.staged, diff.value, isOtherRepo ? snapshot.root : undefined))
 
     await io.setPane(now => ({
       ...now,
@@ -407,6 +545,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     host = {
       run: (argv, init) => $.process.run([...argv], init),
+      list: async path => (await $.fs.list(path)).map(({ name, kind }) => ({ name, kind })),
       getPane: () => read($, pane),
       setPane: fn => update($, pane, fn),
       setMessage: text => update($, message, () => text),
@@ -423,23 +562,31 @@ export const register: Register = on => {
     io.every(POLL_MS, () => {
       void poll(io)
     })
+    io.every(REPOS_POLL_MS, () => {
+      if (isOpen) void refreshRepos(io, false)
+    })
     await $.command.register({
       name: 'sc',
-      description: 'Open a source control pane: stage files, see diffs, commit, and push',
+      description: 'Open a source control pane: stage files, see diffs, commit, and push. /sc full fills the window',
     })
 
     return next(e)
   })
 
-  on('command.run', { command: 'sc' }, async $ => {
-    const opened = await $.ui.open({ id: PANE, title: TITLE })
+  on('command.run', { command: 'sc' }, async ($, e) => {
+    const isFull = e.args.trim() === 'full'
+    const opened = await $.ui.open({ id: PANE, title: TITLE, ...(isFull ? { placement: 'full' as const } : {}) })
 
     if (!opened.isPlaced) {
       return { text: `Could not open the Source Control pane: ${'reason' in opened ? String(opened.reason) : 'no surface draws panes here'}.` }
     }
 
     isOpen = true
-    if (host) await refresh(host)
+    if (host) {
+      await refresh(host)
+      // The first read already started the search; else search again on open.
+      await (readingRepos ?? refreshRepos(host, true))
+    }
 
     return { text: 'Opened the Source Control pane.' }
   })
@@ -489,16 +636,85 @@ export const register: Register = on => {
     const snapshot = data.snapshot
     const stagedCount = snapshot?.staged.length ?? 0
     const isEmptyMessage = typed.trim() === ''
+    const sessionRoot = data.sessionRoot
+    const hasRepoList = sessionRoot !== null && data.repos.length > 1
+    const isFull = e.props.placement === 'full'
+
+    /** The session's repository by its folder's name, any other by its path from it. */
+    const nameOf = (root: string) =>
+      sessionRoot === null || root === sessionRoot
+        ? (root.split(/[\\/]/).filter(part => part !== '').at(-1) ?? root)
+        : root.slice(sessionRoot.length).replace(/^[\\/]+/, '')
 
     const header = (
       <Box flexDirection="row" justifyContent="space-between">
         <Text>
           <Text bold>Source Control</Text>
+          {snapshot && hasRepoList ? <Text> {nameOf(snapshot.root)}</Text> : null}
           {snapshot ? <Text dimColor> {snapshot.branch}</Text> : null}
         </Text>
-        <Button key="refresh" label="Refresh" onPress={() => refresh(io)} />
+        <Box flexDirection="row" gap={1}>
+          {isFull ? (
+            <Text dimColor>Esc to dock</Text>
+          ) : (
+            <Button key="expand" label="Expand" onPress={() => $.ui.open({ id: PANE, title: TITLE, placement: 'full' })} />
+          )}
+          <Button
+            key="refresh"
+            label="Refresh"
+            onPress={async () => {
+              await refresh(io)
+              await refreshRepos(io, true)
+            }}
+          />
+        </Box>
       </Box>
     )
+
+    // Repositories: those with changes and the one shown; the rest fold.
+    const repoList = (() => {
+      if (!hasRepoList) return null
+
+      const shownRoot = snapshot?.root ?? sessionRoot
+      const isListed = (one: RepoSummary) => data.showsClean || one.changeCount > 0 || one.root === shownRoot
+      const listed = data.repos.filter(isListed)
+      const cleanCount = data.repos.filter(one => one.changeCount === 0 && one.root !== shownRoot).length
+
+      return (
+        <Box flexDirection="column">
+          <Text>
+            <Text bold>Repositories</Text>
+            <Text dimColor> {data.repos.length}</Text>
+          </Text>
+          {listed.map(one => {
+            const isShown = one.root === shownRoot
+
+            return (
+              <Box flexDirection="row" gap={1}>
+                <Text color="suggestion">{isShown ? '▸' : ' '}</Text>
+                <Button key={`repo:${one.root}`} plain onPress={() => chooseRepo(io, one.root)}>
+                  <Text bold={isShown}>{nameOf(one.root)}</Text>
+                </Button>
+                <Box flexGrow={1} />
+                <Text dimColor>{one.changeCount > 0 ? String(one.changeCount) : ''}</Text>
+              </Box>
+            )
+          })}
+          {cleanCount === 0 ? null : (
+            <Box flexDirection="row" justifyContent="space-between">
+              <Text dimColor>
+                {data.showsClean ? `${cleanCount} with no changes` : `${cleanCount} more with no changes`}
+              </Text>
+              <Button
+                key="repos-clean"
+                label={data.showsClean ? 'Hide' : 'Show'}
+                onPress={() => io.setPane(now => ({ ...now, showsClean: !now.showsClean }))}
+              />
+            </Box>
+          )}
+        </Box>
+      )
+    })()
 
     if (data.loadError !== null && snapshot === null) {
       return (
@@ -679,6 +895,7 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" gap={1}>
         {header}
+        {repoList}
         {commitBox}
         <Box flexDirection="column" overflowY="scroll">
           {lists}

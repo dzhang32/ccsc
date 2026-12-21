@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
@@ -13,6 +13,7 @@ import { afterEach, beforeEach, test } from 'node:test'
 import {
   commit,
   commitPrompt,
+  findNestedRepos,
   findRepo,
   newCommitSince,
   openCommands,
@@ -22,12 +23,13 @@ import {
   readFileDiff,
   readSnapshot,
   readStagedDiff,
+  readSummary,
   stage,
   stageAll,
   unstage,
   unstageAll,
 } from '../plugins/ccsc/hooks/git.ts'
-import type { Run } from '../plugins/ccsc/hooks/git.ts'
+import type { List, Run } from '../plugins/ccsc/hooks/git.ts'
 
 /** Every argv the module ran, to check what it never runs. */
 const ran: string[][] = []
@@ -389,6 +391,65 @@ async function snapshotNow() {
   assert.ok(read.ok, read.ok ? '' : read.error)
   return read.value
 }
+
+/** Lists a folder as `$.fs.list` does: a link is `other`. */
+const list: List = async path =>
+  readdirSync(path, { withFileTypes: true }).map(entry => ({
+    name: entry.name,
+    kind: entry.isDirectory() ? 'dir' : entry.isFile() ? 'file' : 'other',
+  }))
+
+test('findNestedRepos finds repositories two folders down, ignored ones too', async () => {
+  write('.gitignore', 'repos/\n')
+  for (const name of ['repos', 'repos/app', 'repos/app/sub', 'node_modules', 'node_modules/pkg', 'a', 'a/b', 'a/b/c']) {
+    mkdirSync(join(root, name))
+  }
+  // A repository with its own nested one, which the search does not enter.
+  await rawRun(['git', 'init', '-q', '-b', 'main', join(root, 'repos/app')])
+  await rawRun(['git', 'init', '-q', '-b', 'main', join(root, 'repos/app/sub')])
+  // A .git file, as a worktree or a submodule has.
+  mkdirSync(join(root, 'repos/linked'))
+  write('repos/linked/.git', 'gitdir: /somewhere/else\n')
+  // Not searched: node_modules, and three folders down.
+  await rawRun(['git', 'init', '-q', '-b', 'main', join(root, 'node_modules/pkg')])
+  await rawRun(['git', 'init', '-q', '-b', 'main', join(root, 'a/b/c')])
+
+  assert.deepEqual(await findNestedRepos(list, root), ['repos/app', 'repos/linked'])
+  assert.deepEqual(await findNestedRepos(list, root, 3), ['a/b/c', 'repos/app', 'repos/linked'])
+  // A folder that cannot be listed counts as empty.
+  assert.deepEqual(await findNestedRepos(async () => Promise.reject(new Error('EACCES')), root), [])
+})
+
+test('readSummary gives the branch and the number of changed files', async () => {
+  await seed()
+  write('keep.txt', 'changed\n')
+  write('new.txt', 'new\n')
+  await git('add', 'new.txt')
+  write('new.txt', 'new again\n')
+  write('untracked.txt', 'u\n')
+
+  const read = await readSummary(run, root)
+  assert.ok(read.ok, read.ok ? '' : read.error)
+  // new.txt is staged and changed again, but it is one file.
+  assert.deepEqual(read.value, { root, branch: 'main', changeCount: 3 })
+})
+
+test('the commit prompt for another repository says git -C with its path', async () => {
+  await seed()
+  write('keep.txt', 'one\nTWO\nthree\n')
+  await git('add', 'keep.txt')
+
+  const snap = await snapshotOf()
+  const diff = await readStagedDiff(run, root)
+  assert.ok(diff.ok)
+
+  const prompt = commitPrompt(snap.staged, diff.value, '/work/my repos/app')
+  assert.match(prompt, /Run `git -C '\/work\/my repos\/app' commit` with your message\./)
+  assert.match(prompt, /The changes are in the repository at `\/work\/my repos\/app`/)
+
+  // The session's own repository: a plain git commit, as before.
+  assert.match(commitPrompt(snap.staged, diff.value), /Run `git commit` with your message\./)
+})
 
 test('push publishes a branch with no upstream, then pushes new commits', async () => {
   await seed()
