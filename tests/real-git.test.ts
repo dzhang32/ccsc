@@ -36,9 +36,13 @@ const ran: string[][] = []
 const rawRun: Run = (argv, init = {}) =>
   new Promise((resolve, reject) => {
     const [command = 'git', ...args] = argv
+    // stdin is a pipe only when there is input to send. A pipe that git
+    // never reads can close before the write, which throws EPIPE on Linux.
+    const hasInput = init.stdin !== undefined
     const child = spawn(command, args, {
       cwd: init.cwd,
       env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...init.env },
+      stdio: [hasInput ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     })
     let stdout = ''
     let stderr = ''
@@ -46,7 +50,11 @@ const rawRun: Run = (argv, init = {}) =>
     child.stderr.on('data', chunk => (stderr += chunk))
     child.on('error', reject)
     child.on('close', code => resolve({ exitCode: code ?? 1, stdout, stderr }))
-    child.stdin.end(init.stdin ?? '')
+    if (hasInput) {
+      // A command may exit without reading all of its input.
+      child.stdin?.on('error', () => undefined)
+      child.stdin?.end(init.stdin)
+    }
   })
 
 /** What the module under test runs: recorded, then run. */
