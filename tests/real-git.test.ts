@@ -1,5 +1,5 @@
 /**
- * Runs dz-diff's git module against real git, in a new repository for each
+ * Runs ccsc's git module against real git, in a new repository for each
  * test. Run with `node --test tests/`.
  */
 
@@ -15,6 +15,8 @@ import {
   commitPrompt,
   findRepo,
   newCommitSince,
+  openCommands,
+  openFile,
   pathFrom,
   push,
   readFileDiff,
@@ -24,8 +26,8 @@ import {
   stageAll,
   unstage,
   unstageAll,
-} from '../plugins/dz-diff/hooks/git.ts'
-import type { Run } from '../plugins/dz-diff/hooks/git.ts'
+} from '../plugins/ccsc/hooks/git.ts'
+import type { Run } from '../plugins/ccsc/hooks/git.ts'
 
 /** Every argv the module ran, to check what it never runs. */
 const ran: string[][] = []
@@ -66,7 +68,7 @@ function write(path: string, text: string | Buffer) {
 }
 
 beforeEach(async () => {
-  root = mkdtempSync(join(tmpdir(), 'dz-diff-'))
+  root = mkdtempSync(join(tmpdir(), 'ccsc-'))
   await git('init', '-q', '-b', 'main')
   await git('config', 'user.email', 'test@example.com')
   await git('config', 'user.name', 'Test')
@@ -368,7 +370,7 @@ test('pathFrom gives a repository path as seen from the session folder', () => {
 
 /** A new bare repository to push to, added as `origin` (or `name`). */
 async function addRemote(name = 'origin'): Promise<string> {
-  const remote = mkdtempSync(join(tmpdir(), 'dz-diff-remote-'))
+  const remote = mkdtempSync(join(tmpdir(), 'ccsc-remote-'))
   await rawRun(['git', 'init', '-q', '--bare', '-b', 'main', remote], {})
   await git('remote', 'add', name, remote)
   return remote
@@ -419,7 +421,7 @@ test('push never forces: a branch behind its upstream gets git\'s rejection', as
   try {
     await git('push', '-q', '-u', 'origin', 'main')
     // The remote moves on; the local branch makes its own commit.
-    const other = mkdtempSync(join(tmpdir(), 'dz-diff-other-'))
+    const other = mkdtempSync(join(tmpdir(), 'ccsc-other-'))
     await rawRun(['git', 'clone', '-q', remote, other], {})
     writeFileSync(join(other, 'theirs.txt'), 'theirs\n')
     await rawRun(['git', 'add', '-A'], { cwd: other })
@@ -463,6 +465,40 @@ test('push fails at once in place of asking for a password', async () => {
   const pushed = await push(run, root, await snapshotNow(), false)
   assert.equal(pushed.ok, false)
   assert.ok(Date.now() - started < 20_000)
+})
+
+test('openCommands tries VS Code, then the default app, on each platform', () => {
+  assert.deepEqual(openCommands('macos', '/r/a.ts'), [['open', '-a', 'Visual Studio Code', '/r/a.ts'], ['open', '/r/a.ts']])
+  assert.deepEqual(openCommands('linux', '/r/a.ts'), [['code', '/r/a.ts'], ['xdg-open', '/r/a.ts']])
+  assert.deepEqual(openCommands('wsl', '/r/a.ts'), [['code', '/r/a.ts'], ['wslview', '/r/a.ts'], ['xdg-open', '/r/a.ts']])
+  assert.deepEqual(openCommands('windows', 'C:/r/a.ts'), [['code', 'C:/r/a.ts'], ['explorer.exe', 'C:/r/a.ts']])
+  assert.deepEqual(openCommands('unknown', '/r/a.ts'), [['code', '/r/a.ts'], ['xdg-open', '/r/a.ts']])
+})
+
+test('openFile moves on when a command is missing, and says why when none works', async () => {
+  const tried: string[][] = []
+  const missingCode: Run = async argv => {
+    tried.push([...argv])
+    if (argv[0] === 'code') throw new Error('spawn code ENOENT')
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+  assert.deepEqual(await openFile(missingCode, 'linux', '/r/', 'a.ts'), { ok: true, value: null })
+  assert.deepEqual(tried, [['code', '/r/a.ts'], ['xdg-open', '/r/a.ts']])
+
+  const nothing: Run = async argv => {
+    if (argv[0] === 'code') throw new Error('spawn code ENOENT')
+    return { exitCode: 4, stdout: '', stderr: 'xdg-open: no method available for opening' }
+  }
+  const failed = await openFile(nothing, 'linux', '/r', 'a.ts')
+  assert.equal(failed.ok, false)
+  assert.match(failed.ok ? '' : failed.error, /no method available/)
+
+  // explorer.exe exits 1 even when it opens the file.
+  const explorer: Run = async argv => {
+    if (argv[0] === 'code') throw new Error('not found')
+    return { exitCode: 1, stdout: '', stderr: '' }
+  }
+  assert.deepEqual(await openFile(explorer, 'windows', 'C:/r', 'a.ts'), { ok: true, value: null })
 })
 
 test('the module never runs a command outside stage, unstage, commit, push and reads', () => {

@@ -1,13 +1,13 @@
 {
-  "name": "dz-claude-mods",
-  "description": "dzhang32's Claude Code mods.",
+  "name": "ccsc",
+  "description": "Claude Code source control: a Source Control pane for Claude Code.",
   "owner": {
     "name": "dzhang32"
   },
   "plugins": [
     {
-      "name": "dz-diff",
-      "source": "./plugins/dz-diff",
+      "name": "ccsc",
+      "source": "./plugins/ccsc",
       "description": "A source control pane beside the transcript, like VS Code's: stage, unstage, read diffs, commit, and push."
     }
   ]

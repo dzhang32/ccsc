@@ -1,0 +1,4 @@
+{
+  "description": "ccsc: the /sc command, its Source Control pane, and a refresh after Claude edits files or runs shell commands",
+  "modules": ["./register.tsx"]
+}

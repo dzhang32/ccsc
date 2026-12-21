@@ -1,5 +1,5 @@
 /**
- * dz-diff's data types and its `$.state` contract.
+ * ccsc's data types and its `$.state` contract.
  */
 
 /**
@@ -76,7 +76,7 @@ export type PaneData = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'dz-diff': {
+    'ccsc': {
       pane: Shaped<PaneData>
       message: string
     }

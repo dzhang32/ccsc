@@ -21,10 +21,10 @@ import {
   unstage,
   unstageAll,
 } from './git.ts'
-import type { Outcome, Repo, Run } from './git.ts'
+import type { Outcome, Platform, Repo, Run } from './git.ts'
 
-const PANE = 'dz-diff'
-const TITLE = 'dz-diff'
+const PANE = 'ccsc'
+const TITLE = 'Source Control'
 
 /** The tools after which the pane reads the repository again. */
 const REFRESH_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'Bash', 'PowerShell'])
@@ -53,11 +53,11 @@ const INITIAL: PaneData = {
 }
 
 // Change the tag when PaneData's fields change: a reload keeps old values.
-const pane = atom({ plugin: 'dz-diff', key: 'pane' } as const, INITIAL, { shape: 'pane-3' })
-const message = atom({ plugin: 'dz-diff', key: 'message' } as const, '')
+const pane = atom({ plugin: 'ccsc', key: 'pane' } as const, INITIAL, { shape: 'pane-3' })
+const message = atom({ plugin: 'ccsc', key: 'message' } as const, '')
 
 /**
- * What dz-diff's work needs from the engine, as closures over the `$` of
+ * What ccsc's work needs from the engine, as closures over the `$` of
  * `session.start`, so work that runs after a hook returns can still use it.
  */
 type Host = {
@@ -69,6 +69,8 @@ type Host = {
   every: (ms: number, fn: () => void) => void
   /** The person's own `GIT_SSH_COMMAND`, if set. */
   getSshCommand: () => Promise<string | undefined>
+  /** The operating system the session runs on. */
+  getPlatform: () => Promise<Platform>
 }
 
 /** Sends a prompt to Claude in answer to the person's press. */
@@ -415,30 +417,31 @@ export const register: Register = on => {
         $.clock.every(ms, fn)
       },
       getSshCommand: () => $.env.get('GIT_SSH_COMMAND'),
+      getPlatform: async () => (await $.session.info()).platform ?? 'unknown',
     }
     const io = host
     io.every(POLL_MS, () => {
       void poll(io)
     })
     await $.command.register({
-      name: 'dz-diff',
+      name: 'sc',
       description: 'Open a source control pane: stage files, see diffs, commit, and push',
     })
 
     return next(e)
   })
 
-  on('command.run', { command: 'dz-diff' }, async $ => {
+  on('command.run', { command: 'sc' }, async $ => {
     const opened = await $.ui.open({ id: PANE, title: TITLE })
 
     if (!opened.isPlaced) {
-      return { text: `Could not open the dz-diff pane: ${'reason' in opened ? String(opened.reason) : 'no surface draws panes here'}.` }
+      return { text: `Could not open the Source Control pane: ${'reason' in opened ? String(opened.reason) : 'no surface draws panes here'}.` }
     }
 
     isOpen = true
     if (host) await refresh(host)
 
-    return { text: 'Opened the dz-diff pane.' }
+    return { text: 'Opened the Source Control pane.' }
   })
 
   // These two hooks only watch: if one fails, the close or the tool call goes on.
@@ -468,12 +471,12 @@ export const register: Register = on => {
     const typed = await read($, message)
     const io = host
 
-    if (!io) return <Text dimColor>dz-diff is starting.</Text>
+    if (!io) return <Text dimColor>Source Control is starting.</Text>
 
     const submit: Submit = text =>
       $.prompt.submit({
         text,
-        consent: 'Pressed Commit in the dz-diff pane with an empty message',
+        consent: 'Pressed Commit in the Source Control pane with an empty message',
       })
 
     // The pane can outlive a reload of this module, which forgets it is
@@ -501,7 +504,7 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column" gap={1}>
           {header}
-          <Text color="error">dz-diff cannot read a git repository here.</Text>
+          <Text color="error">There is no git repository here to show.</Text>
           <Text dimColor>{data.loadError}</Text>
         </Box>
       )
@@ -576,7 +579,7 @@ export const register: Register = on => {
       const isGone = entry.status === 'D' || !snapshot
       const openIt = async () => {
         if (!snapshot) return
-        const opened = await openFile(io.run, snapshot.root, entry.path)
+        const opened = await openFile(io.run, await io.getPlatform(), snapshot.root, entry.path)
         if (!opened.ok) await io.setPane(now => ({ ...now, notice: { tone: 'error', text: opened.error } }))
       }
 

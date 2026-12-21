@@ -1,5 +1,5 @@
 /**
- * Every git command dz-diff runs, and the parsing of their output.
+ * Every git command ccsc runs, and the parsing of their output.
  *
  * The functions take a `Run` callback, so the hooks module passes
  * `$.process.run` and the real-git tests pass a child-process runner.
@@ -754,27 +754,48 @@ export async function readFingerprint(run: Run): Promise<string> {
   ].join('\u0001')
 }
 
-/** The app the ↗ opens a file in, before the file type's default app. */
+/** The app the ↗ opens a file in on macOS, before the file's default app. */
 export const EDITOR_APP = 'Visual Studio Code'
 
+/** The operating system, as `$.session.info()` names it. */
+export type Platform = 'macos' | 'windows' | 'wsl' | 'linux' | 'unknown'
+
 /**
- * Opens a file in the repository in VS Code, with macOS `open -a`. Where VS
- * Code is missing it opens the file in its default app. A plain click runs
- * this, so it needs no cmd-click as a `file://` link does.
+ * The commands that open a file, in the order to try them: VS Code first,
+ * then the file's default app.
  */
-export async function openFile(run: Run, root: string, path: string): Promise<Outcome<null>> {
-  const absolute = `${root.replace(/\/+$/, '')}/${path}`
-  let argv: string[] = []
-  let ran: RunResult = { exitCode: 1, stdout: '', stderr: '' }
-  try {
-    for (const tried of [['open', '-a', EDITOR_APP, absolute], ['open', absolute]]) {
-      argv = tried
-      ran = await run(argv)
-      if (ran.exitCode === 0) return { ok: true, value: null }
+export function openCommands(platform: Platform, absolute: string): string[][] {
+  switch (platform) {
+    case 'macos':
+      return [['open', '-a', EDITOR_APP, absolute], ['open', absolute]]
+    case 'windows':
+      return [['code', absolute], ['explorer.exe', absolute]]
+    case 'wsl':
+      return [['code', absolute], ['wslview', absolute], ['xdg-open', absolute]]
+    default:
+      return [['code', absolute], ['xdg-open', absolute]]
+  }
+}
+
+/**
+ * Opens a file in the repository: in VS Code where it is installed, else in
+ * the file's default app. A plain click on ↗ runs this.
+ */
+export async function openFile(run: Run, platform: Platform, root: string, path: string): Promise<Outcome<null>> {
+  const absolute = `${root.replace(/[\\/]+$/, '')}/${path}`
+  let error = 'No command could open the file.'
+
+  for (const argv of openCommands(platform, absolute)) {
+    try {
+      const ran = await run(argv)
+      // explorer.exe exits 1 even when it opens the file.
+      if (ran.exitCode === 0 || argv[0] === 'explorer.exe') return { ok: true, value: null }
+      error = errorOf(argv, ran)
+    } catch (thrown) {
+      // The command is not installed: try the next one.
+      error = `${argv[0]}: ${String(thrown instanceof Error ? thrown.message : thrown)}`
     }
-  } catch (error) {
-    return { ok: false, error: String(error instanceof Error ? error.message : error) }
   }
 
-  return { ok: false, error: errorOf(argv, ran) }
+  return { ok: false, error }
 }

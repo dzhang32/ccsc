@@ -1,0 +1,10 @@
+{
+  "name": "ccsc",
+  "description": "Claude Code source control: a pane beside the transcript, like VS Code's Source Control view. Stage and unstage files, read their diffs, commit with your own message or one that Claude writes, and push.",
+  "author": { "name": "dzhang32" },
+  "homepage": "https://github.com/dzhang32/ccsc",
+  "repository": "https://github.com/dzhang32/ccsc",
+  "license": "MIT",
+  "keywords": ["git", "source-control", "diff", "commit", "pane"],
+  "types": "./types/index.d.ts"
+}

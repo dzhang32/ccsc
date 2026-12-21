@@ -1,16 +1,16 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { On, SessionInfo } from 'claude-code'
 
 import { fakeGit, ROOT, STATUS, subcommandOf } from './fake-git.ts'
 import type { Answer } from './fake-git.ts'
 
 const PANE = {
-  plugin: 'dz-diff',
+  plugin: 'ccsc',
   component: 'Pane',
-  requestId: 'dz-diff',
+  requestId: 'ccsc',
   props: {
-    title: 'dz-diff',
+    title: 'Source Control',
     isFocused: false,
     bodyColumns: 80,
     placement: 'dock',
@@ -21,11 +21,11 @@ const PANE = {
 
 const SURFACES = ['terminal', 'desktop'] as const
 
-/** The only git subcommands dz-diff may run. */
+/** The only git subcommands ccsc may run. */
 const ALLOWED = ['rev-parse', 'status', 'diff', 'add', 'restore', 'hash-object', 'commit', 'log', 'rev-list']
 
 /**
- * Starts a session with a fake git beneath, and runs /dz-diff.
+ * Starts a session with a fake git beneath, and runs /sc.
  */
 async function setup(
   $: Engine,
@@ -37,7 +37,7 @@ async function setup(
   const envs: Record<string, string>[] = []
   const clock = mock.clock(on)
 
-  on('command.register', () => ({ value: { command: 'dz-diff' } }))
+  on('command.register', () => ({ value: { command: 'sc' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('process.run', (_, e) => {
@@ -45,6 +45,7 @@ async function setup(
     return { value: { ...git.answer(e.argv, e.init?.stdin), isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('env.get', () => ({ value: undefined }))
+  on('session.info', () => ({ value: { platform: 'macos' } as SessionInfo }))
   on('prompt.submit', (_, e) => {
     prompts.push(e.text)
     return { text: e.text }
@@ -52,7 +53,7 @@ async function setup(
 
   await $.session.start({ cwd: ROOT, surface: 'desktop', isInteractive: true })
   const opened = await $.command.run({
-    command: 'dz-diff',
+    command: 'sc',
     args: '',
     origin: { kind: 'composer' },
     presentation: { isFullscreen: true, columns: 200 },
@@ -66,9 +67,9 @@ async function setup(
   return { git, prompts, envs, clock, opened, statusReads, commits, pushes }
 }
 
-test('/dz-diff opens the pane and lists both sections with status and counts', async ($, on) => {
+test('/sc opens the pane and lists both sections with status and counts', async ($, on) => {
   const { opened, git } = await setup($, on)
-  expect(opened).toEqual({ text: 'Opened the dz-diff pane.' })
+  expect(opened).toEqual({ text: 'Opened the Source Control pane.' })
 
   for (const surface of SURFACES) {
     const ui = await $.ui.mount({ ...PANE, surface })
@@ -286,7 +287,7 @@ test('outside a git repository the pane says so, with git\'s output', async ($, 
   )
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
 
-  expect(await ui.find({ type: 'Text', text: /cannot read a git repository/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /no git repository here/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /fatal: not a git repository/ })).toBeDefined()
   await ui.unmount()
 })

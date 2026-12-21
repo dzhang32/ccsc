@@ -1,4 +1,0 @@
-{
-  "description": "dz-diff: the /dz-diff command, its pane, and a refresh after Claude edits files or runs shell commands",
-  "modules": ["./register.tsx"]
-}
